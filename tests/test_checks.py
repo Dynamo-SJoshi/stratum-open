@@ -343,15 +343,60 @@ def test_a_secret_in_a_docstring_is_still_found():
     ("db.py", 'cur.execute("DELETE FROM users WHERE id = " + user_id)'),
     ("db.py", 'query = "UPDATE users SET name = \'{}\'".format(name)'),
     ("db.js", "db.query(`SELECT * FROM users WHERE id = ${req.params.id}`);"),
+    # The escape hatches are calls, not tags, and dedent`` and String.raw`` only build a string.
+    ("db.ts", "await prisma.$queryRawUnsafe(`SELECT * FROM users WHERE id = ${id}`)"),
+    ("db.ts", "await sql.unsafe(`SELECT * FROM users WHERE id = ${id}`)"),
+    ("db.ts", "await db.query(dedent`SELECT * FROM users WHERE id = ${id}`)"),
+    ("db.ts", "await db.query(String.raw`SELECT * FROM users WHERE id = ${id}`)"),
+    ("db.ts", "await db.query(mysql`SELECT * FROM users WHERE id = ${id}`)"),
+    # A raw-text helper inside a tag's ${...} puts its value in as text, not as a bind parameter.
+    ("db.ts", "await prisma.$queryRaw`SELECT * FROM ${Prisma.raw(table)} WHERE id = ${id}`"),
+    ("db.ts", "await sql`SELECT * FROM users WHERE id = ${sql.unsafe(x)}`"),
+    ("db.ts", "await db.execute(sql`SELECT * FROM users ORDER BY ${sql.raw(column)}`)"),
+    # A `}` inside the ${...} (an object literal, destructuring) doesn't hide a raw helper after it.
+    ("db.ts", "await db.execute(sql`SELECT * FROM users ORDER BY "
+              "${sql.join(sorts.map(({ col }) => sql.raw(col)), sql.raw(', '))}`);"),
+    ("db.ts", "await prisma.$queryRaw`SELECT * FROM users ORDER BY ${order({ by }) && Prisma.raw(by)}`;"),
+    # A tagged query joined to more text is still built from strings.
+    ("db.ts", "await db.query(sql`SELECT * FROM users WHERE id = ${id}` + filter)"),
     ("db.go", 'db.Query(fmt.Sprintf("SELECT * FROM users WHERE name = \'%s\'", name))'),
 ])
 def test_sql_built_from_strings_is_high(path, line):
     assert only(run(diff(path, [line])), "code/sql").severity == "high"
 
 
+QUERY = "return db.prepare(sql`SELECT * FROM users WHERE name = '${name}'`).all();"
+
+
+@pytest.mark.parametrize("tag", [
+    "const sql = String.raw;",
+    "const sql = (strings, ...values) => strings.reduce((a, s, i) => a + values[i - 1] + s);",
+    "const sql = async (strings) => strings.join('');",
+    "function sql(strings, ...values) {",
+])
+def test_a_sql_tag_the_file_makes_itself_is_not_trusted(tag):
+    """A file's own `sql` tag builds a plain string, so its templates are built from strings."""
+    assert found([tag, QUERY], "db/users.ts") == [("code/sql", 2)]
+
+
+def test_a_sql_tag_from_a_driver_is_trusted():
+    assert found(["const sql = postgres(process.env.DATABASE_URL);", QUERY], "db/users.ts") == []
+
+
 @pytest.mark.parametrize("path,line", [
     ("db.py", 'cur.execute("SELECT * FROM users WHERE id = %s", (user_id,))'),
     ("db.py", 'cur.execute("SELECT * FROM users WHERE id = ?", [user_id])'),
+    # A SQL tag sends the template's values as bind parameters.
+    ("db.ts", "const a = await sql`SELECT * FROM users WHERE id = ${id}`;"),
+    ("db.ts", "const b = await prisma.$queryRaw`SELECT * FROM users WHERE email = ${email}`;"),
+    ("db.ts", "const b = await prisma.$queryRaw<User[]>`SELECT * FROM users WHERE email = ${email}`;"),
+    ("db.ts", "const c = await sql<Array<{ id: number }>>`SELECT id FROM users WHERE name = ${name}`;"),
+    ("db.ts", "await prisma.$executeRaw`DELETE FROM users WHERE id = ${id}`;"),
+    ("db.ts", "await db.execute(sql`UPDATE users SET name = ${name} WHERE id = ${id}`);"),
+    ("db.ts", "await db.query(SQL`SELECT * FROM users WHERE id = ${id}`);"),
+    ("db.ts", "const q = Prisma.sql`SELECT * FROM users WHERE id = ${id}`;"),
+    # Helpers that keep the values as bind parameters don't count as raw.
+    ("db.ts", "await prisma.$queryRaw`SELECT * FROM users WHERE id IN (${Prisma.join(ids)})`;"),
     ("db.py", 'print(f"Select a file from {folder}")'),
     ("db.py", 'log.info(f"Deleted from {table}: {count} rows")'),
     ("tests/test_db.py", 'cur.execute(f"SELECT * FROM users WHERE id = {user_id}")'),
