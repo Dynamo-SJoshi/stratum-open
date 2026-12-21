@@ -100,6 +100,12 @@ def stopped_body(body: str) -> str | None:
 class State:
     head: str = ""  # the last commit reviewed; the model read it all except `unread`
     findings: list[dict[str, Any]] = field(default_factory=list)  # model findings, with "snippet"
+    # What the model said of the PR as a whole, as in `Summary`; "" when it hasn't answered. `said_of`: a hash
+    # of what it said it of (the title, the description, and the diff of the files it can be sent).
+    said_of: str = ""
+    model_summary: str = ""
+    matches_description: str = ""
+    mismatch: str = ""
     ignored: list[str] = field(default_factory=list)  # fingerprints
     ignored_rules: list[str] = field(default_factory=list)
     triage: dict[str, Any] = field(default_factory=dict)
@@ -128,6 +134,10 @@ class State:
             return cls(
                 head=str(data.get("head", "")),
                 findings=[f for f in data.get("findings", []) if isinstance(f, dict)],
+                said_of=str(data.get("said_of") or ""),
+                model_summary=str(data.get("model_summary") or ""),
+                matches_description=str(data.get("matches_description") or ""),
+                mismatch=str(data.get("mismatch") or ""),
                 ignored=[str(x) for x in data.get("ignored", [])],
                 ignored_rules=[str(x) for x in data.get("ignored_rules", [])],
                 triage=data.get("triage") if isinstance(data.get("triage"), dict) else {},

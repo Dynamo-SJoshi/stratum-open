@@ -1,5 +1,6 @@
 """End to end on a fake GitHub: review, publish, push again, commands."""
 
+import base64
 import json
 import time
 
@@ -10,6 +11,7 @@ from fakes import FakeGitHub, FakeModel
 from stratum_open.github import publish
 from stratum_open.github.commands import handle, parse
 from stratum_open.model import Reply
+from stratum_open.platform import CI
 from stratum_open.policy import parse_policy
 from stratum_open.runner import Context, review_pull
 from stratum_open.storage import SQLiteStorage
@@ -974,6 +976,198 @@ def test_the_tries_count_towards_the_size_kept_for_unread_files(gh, monkeypatch)
     review_pull(context(gh, prose()), 7)
     state = publish.State.decode(gh.issue_comments_[7][0]["body"])
     assert (state.head, state.unread, state.tries) == ("", [], [])  # the old (empty) head is kept: the next run reads it all
+
+
+# ── what the model said of the PR as a whole (#281) ──────────────────────
+
+NO = model_answer(findings=[], summary="Halves nothing.", matches_description="no", mismatch="it converts x, not the output")
+YES = model_answer(findings=[], summary="Converts the input.")
+DOWN_REPLY = Reply("", "m", 0, error="couldn't reach the model: ConnectTimeout")
+
+
+def said(gh):
+    """The PR's labels, the summary's lines from the model on the PR as a
+    whole, and the same as the state keeps it."""
+    [body] = [c["body"] for c in gh.issue_comments_[7] if publish.SUMMARY_MARKER in c["body"]]
+    state = publish.State.decode(body)
+    return (gh.labels[7], [line for line in body.split("\n") if line.startswith(("**What this PR does:**", "**Matches its description:**"))],
+            (state.model_summary, state.matches_description, state.mismatch))
+
+
+SAID_NO = (["triage: needs work"], ["**What this PR does:** Halves nothing.", "**Matches its description:** No. it converts x, not the output"],
+           ("Halves nothing.", "no", "it converts x, not the output"))
+SAID_YES = (["triage: ready"], ["**What this PR does:** Converts the input."], ("Converts the input.", "yes", ""))
+SAID_NOTHING = (["triage: ready"], [], ("", "", ""))
+
+
+def test_a_run_with_no_model_call_keeps_what_the_model_said_of_the_pr():
+    gh = FakeGitHub(diff=CLEAN, permissions={"mona": "write"})
+    model = FakeModel(NO)
+    ctx = context(gh, model)
+    review_pull(ctx, 7)
+    assert said(gh) == SAID_NO
+    event, payload = comment_event("/stratum ignore model:dead-code", login="mona")
+    assert handle(ctx, event, payload) == "ignore"
+    assert said(gh) == SAID_NO
+    outcome = review_pull(ctx, 7, at="a" * 40)  # CI finished
+    assert said(gh) == SAID_NO and "it converts x, not the output" in outcome.triage.reasons[0]
+    assert len(model.prompts) == 1
+    # With the model turned off since, what it said stands, as its findings do.
+    review_pull(context(gh, None, parse_policy("review:\n  endpoint: off\ntriage:\n  enabled: true\n")), 7)
+    assert said(gh) == SAID_NO
+
+
+def test_a_new_diff_never_gets_what_the_model_said_of_the_last_one():
+    gh = FakeGitHub(diff=CLEAN)
+    review_pull(context(gh, FakeModel(NO)), 7)
+    gh.compare[("a" * 40, "b" * 40)] = ["app/util.py"]
+    gh.move_head(7, "b" * 40, CLEAN.replace("int(x)", "float(x)"))
+    review_pull(context(gh, FakeModel()), 7, retry=False)  # an ignore before the push's review
+    assert said(gh) == SAID_NOTHING
+    review_pull(context(gh, FakeModel(DOWN_REPLY)), 7)
+    assert said(gh) == SAID_NOTHING
+    review_pull(context(gh, FakeModel(YES)), 7)
+    assert said(gh) == SAID_YES
+    # "Update branch": a new commit with the same diff, which isn't sent to the model.
+    gh.compare[("b" * 40, "c" * 40)] = []
+    gh.move_head(7, "c" * 40)
+    review_pull(context(gh, FakeModel()), 7)
+    assert said(gh) == SAID_YES
+
+
+@pytest.mark.parametrize("key", ["title", "body"])
+@pytest.mark.parametrize("answer, verdict", [(NO, SAID_NO), (YES, SAID_YES)])
+def test_an_edited_title_or_description_has_the_model_asked_again(key, answer, verdict):
+    gh = FakeGitHub(diff=CLEAN, permissions={"mona": "write"})
+    review_pull(context(gh, FakeModel(NO)), 7)
+    gh.pulls[7][key] += "."
+    # An ignore asks the model nothing, and doesn't settle it for the runs after it.
+    handle(context(gh, FakeModel()), *comment_event("/stratum ignore model:dead-code", login="mona"))
+    assert said(gh) == SAID_NOTHING
+    model = FakeModel(answer)
+    for _ in range(2):  # CI finished, twice
+        review_pull(context(gh, model), 7, at="a" * 40)
+        assert said(gh) == verdict and len(model.prompts) == 1
+
+
+def test_the_model_asked_again_after_an_edit_is_told_what_it_found():
+    # Without that, it can report the same line again in other words, as a second comment.
+    gh = FakeGitHub(diff=CLEAN)
+    found = {"file": "app/util.py", "code": "x = int(x)", "line": 2, "severity": "medium", "category": "bug",
+             "title": "Floats are cut off", "detail": "double(1.5) returns 2.", "fix": "Keep x as it is."}
+    review_pull(context(gh, FakeModel(model_answer(findings=[found]))), 7)
+    gh.pulls[7]["body"] += "."
+    model = FakeModel(YES)
+    outcome = review_pull(context(gh, model), 7, at="a" * 40)
+    assert "Floats are cut off" in model.prompts[0][1]
+    assert [f.title for f in outcome.findings] == ["Floats are cut off"] and len(gh.threads) == 1
+
+
+def test_a_push_of_only_a_file_too_big_to_send_has_the_model_asked_about_the_rest():
+    gh = FakeGitHub(diff=small_and_big())
+    skip = parse_policy("review:\n  profile: small\n  context_tokens: 6000\n  large_patch: skip\ntriage:\n  enabled: true\n")
+    review_pull(context(gh, FakeModel(NO), policy=skip), 7)
+    gh.compare[("a" * 40, "b" * 40)] = ["app/big.py"]
+    gh.move_head(7, "b" * 40, small_and_big().replace("compute(599)", "compute(0)"))
+    model = FakeModel(NO)
+    for _ in range(3):  # the push, then CI finished, twice
+        review_pull(context(gh, model, policy=skip), 7)
+    assert said(gh)[2][1] == "no" and len(model.prompts) == 1
+
+
+def test_no_description_and_an_empty_one_are_the_same():
+    gh = FakeGitHub(diff=CLEAN)
+    gh.pulls[7]["body"] = None
+    review_pull(context(gh, FakeModel(NO)), 7)
+    gh.pulls[7]["body"] = ""
+    model = FakeModel()
+    review_pull(context(gh, model), 7, at="a" * 40)
+    assert said(gh) == SAID_NO and not model.prompts
+
+
+def test_a_push_the_model_isnt_sent_keeps_what_it_said():
+    gh = FakeGitHub(diff=CLEAN)
+    review_pull(context(gh, FakeModel(NO)), 7)
+    gh.compare[("a" * 40, "b" * 40)] = ["logo.png"]
+    gh.move_head(7, "b" * 40, CLEAN + "diff --git a/logo.png b/logo.png\nindex 1111111..2222222 100644\nBinary files a/logo.png and b/logo.png differ\n")
+    model = FakeModel()
+    review_pull(context(gh, model), 7)
+    assert said(gh) == SAID_NO and not model.prompts
+
+
+def test_reading_every_file_again_replaces_what_the_model_said():
+    gh = FakeGitHub(diff=CLEAN)
+    review_pull(context(gh, FakeModel(NO)), 7)
+    gh.move_head(7, "b" * 40)  # a rebase: the same diff
+    review_pull(context(gh, FakeModel(DOWN_REPLY)), 7)
+    assert said(gh) == SAID_NO
+    review_pull(context(gh, FakeModel(YES)), 7)  # what it couldn't read is all of it
+    assert said(gh) == SAID_YES
+
+
+def test_a_no_about_the_old_description_doesnt_outlast_a_yes_about_the_new_one():
+    gh = FakeGitHub(diff=two_files())
+    review_pull(context(gh, FakeModel(NO, DOWN), policy=SPLIT), 7)
+    gh.pulls[7]["body"] = "Convert the input to an int"
+    review_pull(context(gh, FakeModel(YES), policy=SPLIT), 7)  # only the file it couldn't read
+    assert said(gh)[2] == ("Converts the input.", "yes", "")
+
+
+def test_a_new_base_has_the_model_asked_again():
+    gh = FakeGitHub(diff=two_files())
+    review_pull(context(gh, FakeModel(NO, YES), policy=SPLIT), 7)
+    assert said(gh)[2][1] == "no"
+    gh.move_head(7, "a" * 40, CLEAN)  # the same commit, against another branch
+    review_pull(context(gh, FakeModel(YES), policy=SPLIT), 7, at="a" * 40)
+    assert said(gh)[2] == ("Converts the input.", "yes", "")
+
+
+def test_a_pr_the_model_can_never_read_has_no_verdict_to_wait_for():
+    gh = FakeGitHub(diff="diff --git a/logo.png b/logo.png\nindex 1111111..2222222 100644\nBinary files a/logo.png and b/logo.png differ\n",
+                    linked=[], ci=CI.NONE)
+    policy = parse_policy("triage:\n  enabled: true\n  ready_min_evidence: 1\n")
+    assert review_pull(context(gh, FakeModel(), policy), 7).triage.key == review_pull(context(gh, None, policy), 7).triage.key == "low_effort"
+
+
+def test_a_full_review_replaces_what_the_model_said_only_when_it_answers():
+    gh = FakeGitHub(diff=CLEAN)
+    review_pull(context(gh, FakeModel(NO)), 7)
+    review_pull(context(gh, FakeModel(DOWN_REPLY)), 7, full=True)
+    assert said(gh) == SAID_NO
+    review_pull(context(gh, FakeModel(YES)), 7, full=True)
+    assert said(gh) == SAID_YES
+
+
+@pytest.mark.parametrize("first, second, verdict", [("no", "yes", "no"), ("yes", "no", "no"), ("yes", "partly", "partly")])
+def test_a_file_read_later_on_the_same_commit_counts_as_part_of_the_same_review(first, second, verdict):
+    # As when both calls are in one review: the worse verdict and the first summary.
+    def answer(match):
+        return model_answer(findings=[], summary=f"Says {match}.", matches_description=match, mismatch="" if match == "yes" else f"why {match}")
+
+    gh = FakeGitHub(diff=two_files())
+    review_pull(context(gh, FakeModel(answer(first), DOWN), policy=SPLIT), 7)
+    model = FakeModel(answer(second))
+    review_pull(context(gh, model, policy=SPLIT), 7)
+    assert len(model.prompts) == 1 and said(gh)[2] == (f"Says {first}.", verdict, f"why {verdict}")
+
+
+def test_what_the_model_said_is_kept_when_the_unread_files_are_too_many_to_list(monkeypatch):
+    # The state then keeps the old head, but what the model said is about the PR as it is now.
+    gh = FakeGitHub(diff=two_files())
+    review_pull(context(gh, FakeModel(YES, YES), policy=SPLIT), 7)
+    gh.compare[("a" * 40, "b" * 40)] = ["app/alpha.py", "app/beta.py"]
+    gh.move_head(7, "b" * 40)
+    monkeypatch.setattr("stratum_open.runner.MAX_UNREAD_BYTES", 5)
+    outcome = review_pull(context(gh, FakeModel(NO, DOWN), policy=SPLIT), 7)
+    assert outcome.triage.key == "needs_work"
+    state = publish.State.decode(gh.issue_comments_[7][0]["body"])
+    assert (state.head, state.matches_description) == ("a" * 40, "no")
+
+
+def test_a_summary_from_before_the_verdict_was_kept_has_none():
+    old = {"head": "a" * 40, "findings": [], "mismatch": None}
+    state = publish.State.decode(f"<!-- stratum:state {base64.b64encode(json.dumps(old).encode()).decode()} -->")
+    assert (state.head, state.model_summary, state.matches_description, state.mismatch) == ("a" * 40, "", "", "")
 
 
 class ModelServer:

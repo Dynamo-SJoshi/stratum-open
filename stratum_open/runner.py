@@ -8,6 +8,7 @@ from).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 from dataclasses import dataclass, field, replace
@@ -23,7 +24,7 @@ from stratum_open.github.api import GitHub, GitHubError
 from stratum_open.model import Model
 from stratum_open.policy import Policy, endpoint_off, load_policy, matches_any
 from stratum_open.profiles import model_settings_line
-from stratum_open.review import ReviewResult
+from stratum_open.review import ReviewResult, _worse
 from stratum_open.review_large import LargeReview
 from stratum_open.storage import NullStorage, Storage
 from stratum_open.track_record import AuthorRecord, author_identity, build_records, describe_subprocess_error
@@ -189,6 +190,10 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     if at and head != at:
         return Outcome(number, "superseded", note="a newer commit arrived", head=head)
     files = parse_diff(gh.pull_diff(number))
+    # What the model judges: the title, the description, and the files it can be sent.
+    sent = [f for f in files if sendable(f, ctx.policy.ignored)]
+    judged = repr([pull.get("title") or "", pull.get("body") or "", sent])
+    said_of = hashlib.sha256(judged.encode()).hexdigest()[:16]
     paths = [f.path for f in files]
     comments = gh.issue_comments(number)
     existing = publish.find_summary(comments, ctx.bot)
@@ -215,10 +220,14 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     # review` (a full review) starts them again.
     tries = state.tries_by_path() if state.head == head and not full else {}
     retried: set[str] = set()
-    if changed is not None and reads:
+    incremental = changed is not None
+    if incremental and reads:
         retried = (set(state.unread) & set(paths)) - changed - {p for p, n in tries.items() if n >= MAX_UNUSABLE_TRIES}
         changed = changed | retried
-    incremental = changed is not None
+        # An edited description, say: what the model said is about the old one, and no file is due that would have
+        # it asked again. It reads them all, and is told what it already found, so it doesn't say it twice.
+        if state.said_of != said_of and not any(f.path in changed for f in sent):
+            changed, incremental = set(paths), False
 
     notes, hotspots, boundary, file_notes = _history(ctx, files, pull)
     record = _record(ctx, pull)
@@ -364,10 +373,21 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
                 score = max(0, min(100, risk_score(findings)))
                 conclusion = default_conclusion(findings, complete, policy, score)
             existing = latest  # edit the summary that's there now, never post a second one
+    # What the model says of the PR as a whole. While what it judges is the same, what it said stands.
+    # A run that reads only some of the files replaces it with something worse, never better (as
+    # between the calls of one review); one that reads them all replaces it.
+    kept = state if state.said_of == said_of else publish.State()
+    partial = incremental and any(f.path not in changed for f in sent)
+    model_summary = large.summary if large and large.synthesized else result.summary if result and result.ran else ""
+    model_summary = (kept.model_summary or model_summary) if partial else (model_summary or kept.model_summary)
+    matches, mismatch = (result.matches_description, result.mismatch) if result else ("", "")
+    if not _worse(matches, kept.matches_description if partial else ""):
+        matches, mismatch = kept.matches_description, kept.mismatch
     sorted_pr = triage(
-        facts, findings, policy,
-        matches_description=result.matches_description if result else "", mismatch=result.mismatch if result else "",
-        record=record, agent=agent, description_unknown=ctx.model is not None and not (result and result.matches_description),
+        facts, findings, policy, matches_description=matches, mismatch=mismatch,
+        record=record, agent=agent,
+        # Not when no file can be sent to the model: no verdict is coming, then.
+        description_unknown=ctx.model is not None and not matches and bool(sent),
     )
 
     coverage = _large_coverage(large) + _coverage(result, incremental, changed - retried if changed is not None else None, state.head, files,
@@ -387,8 +407,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
                 + (f"; and {len(hidden) - 10} more." if len(hidden) > 10 else "."))
     summary = publish.Summary(
         findings=findings, inline=set(), policy=policy, model_name=ctx.model.name if ctx.model else None,
-        model_summary=(large.summary if large and large.synthesized else result.summary if result and result.ran else ""),
-        matches_description=result.matches_description if result else "", mismatch=result.mismatch if result else "",
+        model_summary=model_summary, matches_description=matches, mismatch=mismatch,
         triage=sorted_pr, notes=notes, coverage=coverage, problems=problems,
         muted=sorted(set(muted) | set(learned.rules)) if learned else muted,
         **_walkthrough(large, findings), hidden=_hidden_line(hidden, learned, number), label_held=held,
@@ -407,6 +426,9 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
         unread=state.unread if keep_head else unread,
         tries=state.tries if keep_head else unread_tries,
         findings=[publish.state_finding(f, snippet_of(f, files)) for f in findings if f.source == "model"],
+        # "", so the next run that can ask the model does: it's off, or all that was due is too big to send.
+        said_of=said_of if kept is state or (reads and (not partial or result.calls)) else "",
+        model_summary=model_summary, matches_description=matches, mismatch=mismatch,
         ignored=state.ignored, ignored_rules=state.ignored_rules,
         triage={**(state.triage if held else sorted_pr.as_dict()), "additions": facts.additions, "deletions": facts.deletions},
     )
