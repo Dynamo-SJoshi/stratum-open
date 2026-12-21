@@ -271,6 +271,31 @@ class GitHub:
             raise GitHubError(200, "the issues it closes can't be read")
         return numbers
 
+    def same_issue_pulls(self, number: int) -> dict[int, list[str]]:
+        """For each issue of this repository that PR `number` closes, the
+        other open PRs here, drafts too, that close it; issues no other PR
+        closes are left out. One GraphQL query. An issue or a PR in another
+        repository has a number that means nothing here, so it's left out."""
+        owner, name = self.repo.split("/", 1)
+        data = self.graphql(
+            "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number)"
+            "{closingIssuesReferences(first:10){nodes{number repository{nameWithOwner}"
+            "closedByPullRequestsReferences(first:100,includeClosedPrs:false){nodes{number state repository{nameWithOwner}}}}}}}}",
+            owner=owner, name=name, number=number,
+        )
+        here = self.repo.lower()
+        issues = (((data.get("repository") or {}).get("pullRequest") or {}).get("closingIssuesReferences") or {}).get("nodes") or []
+        found: dict[int, list[str]] = {}
+        for issue in issues:
+            if not isinstance(issue, dict) or _repository(issue) != here or not isinstance(issue.get("number"), int):
+                continue
+            pulls = (issue.get("closedByPullRequestsReferences") or {}).get("nodes") or []
+            others = {pull["number"] for pull in pulls if isinstance(pull, dict) and _repository(pull) == here and pull.get("state") == "OPEN"
+                      and isinstance(pull.get("number"), int) and pull["number"] != number}
+            if others:
+                found[issue["number"]] = [f"#{n}" for n in sorted(others)]
+        return found
+
     def ci_state(self, sha: str, *, ignore: set[str]) -> CI:
         """What the commit's checks, statuses and `pull_request` workflow
         runs say: failed when one failed, held when a workflow waits for a

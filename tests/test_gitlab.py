@@ -43,6 +43,26 @@ def _finding(replacement: str | None, start: int = 5, end: int = 5) -> Finding:
                    source="model", rule="model:t", replacement=replacement)
 
 
+def test_same_issue_pulls_asks_each_issue_for_the_other_open_mrs(monkeypatch):
+    gl = GitLab("token", "acme/widget", api="https://gitlab.example/api/v4")
+
+    def mr(iid, state="opened", project=42):
+        return {"iid": iid, "state": state, "project_id": project}
+
+    gl._mrs[7] = mr(7)  # as `pull` read it, so it isn't asked for again
+    pages = {
+        "/projects/acme%2Fwidget/merge_requests/7/closes_issues": [
+            {"iid": 12, "project_id": 42}, {"iid": 14, "project_id": 42}, {"iid": 15, "project_id": 8}],
+        "/projects/acme%2Fwidget/issues/12/closed_by": [mr(7), mr(9), mr(4), mr(5, "merged"), mr(3, project=8)],
+        "/projects/acme%2Fwidget/issues/14/closed_by": [mr(7), mr(6, "closed")],
+        "/projects/acme%2Fwidget/issues/15/closed_by": [mr(7), mr(2)],
+    }
+    monkeypatch.setattr(gl, "paginate", lambda path, **params: iter(pages[path]))
+    # Not this MR, nor one merged or closed, nor one in another project (8); and that project's issue 15 isn't this one's.
+    assert gl.same_issue_pulls(7) == {12: ["!4", "!9"]}
+    assert gl.linked_issues(7) == [12, 14, 15]  # triage asks only whether the MR links an issue, wherever it is
+
+
 def test_the_suggestion_takes_gitlabs_header():
     body = publish.comment_body(_finding("x = 1"), feedback=False)
     assert "```suggestion:-0+0\nx = 1\n```" in gitlab_body(body, suggestion_above=0)

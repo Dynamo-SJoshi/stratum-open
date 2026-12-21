@@ -142,6 +142,21 @@ def test_ci_waiting_for_approval_is_not_a_pass(fake_github, make_context, fake_m
     assert_contract(fake_github, number=7, head=HEAD, logs=logs)
 
 
+def test_a_review_names_the_other_open_prs_that_close_its_issues(fake_github, make_context, fake_model, logs):
+    clean = DIFF.replace(f"+    {SQL_LINE}", '+    cur = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,))')
+    fake_github.add_pull(4, diff=clean, title="Fix it", body=None, linked_issues=[12])
+    fake_github.add_pull(5, diff=clean, title="Fix it too", body=None, linked_issues=[12, 13])
+    fake_github.add_pull(7, diff=clean, linked_issues=[12, 14])
+    fake_model.queue(Response.ok(json_reply([])))
+    review_pull(make_context(policy_text=ON), 7)
+    [body] = [c["body"] for c in fake_github.issue_comments[7] if publish.SUMMARY_MARKER in c["body"]]
+    assert [line for line in body.split("\n") if line.startswith("**Same issue:**")] == [
+        "**Same issue:** #4 and #5, open when this was reviewed, close #12 too."]
+    asked = [r for r in fake_github.requests_to("POST", r"^/graphql$") if "closedByPullRequestsReferences" in r["body"]["query"]]
+    assert len(asked) == 1  # one query for all of the PR's issues
+    assert "{nodes{number state repository{nameWithOwner}}}" in asked[0]["body"]["query"]
+
+
 CLEAN = DIFF.replace(f"+    {SQL_LINE}", '+    cur = conn.execute("SELECT * FROM users WHERE id = ?", (user_id,))')
 PASSED = [{"name": "tests", "status": "completed", "conclusion": "success"}]
 
