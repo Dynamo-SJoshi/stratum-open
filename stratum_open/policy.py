@@ -88,6 +88,7 @@ class Checks:
     build_bot_prs: bool = False  # let those two build a PR a bot opened (Dependabot, Renovate), which runs the releases it brings in
     # Last, so code that builds Checks by position keeps its meaning.
     bandit: bool = True  # Bandit's Python security checks, when it's installed (the Action installs it)
+    install_time: bool = False  # code that runs on install or build: npm lifecycle scripts, setup.py and build.rs that run a command or connect out, a download piped into a shell
 
 
 @dataclass(frozen=True)
