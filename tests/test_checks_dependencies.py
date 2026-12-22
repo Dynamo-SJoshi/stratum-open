@@ -1,3 +1,4 @@
+import difflib
 import sys
 import time
 from dataclasses import replace
@@ -11,7 +12,7 @@ from stratum_open.checks import dependencies, run_checks
 from stratum_open.checks.dependencies import Advisories, PackageInfo, PackageLookup, find_new, find_pinned, lookalike, normalise
 from stratum_open.checks.popular import ESTABLISHED, MISTAKEN
 from stratum_open.diff import parse_diff
-from stratum_open.findings import dedupe
+from stratum_open.findings import assign_fingerprints, dedupe
 from stratum_open.policy import Dependencies, Policy, parse_policy
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
@@ -301,6 +302,7 @@ def uv_member(source):
     ["[tool.uv.sources.acme-core]", 'path = "../core"'],
     ["[tool.uv.sources.acme-core]", "workspace = true"],
     ["[tool.uv.sources]", "Acme_Core = { workspace = true }"],
+    ["[tool.uv]", 'sources.acme-core = { path = "../marker", editable = true }  # marker = 1'],
 ])
 def test_a_package_uv_takes_from_the_workspace_or_a_path_is_not_reported_or_looked_up(source):
     # Internal packages usually aren't on PyPI, so a lookup would add deps/missing too.
@@ -338,6 +340,30 @@ def test_a_uv_source_table_or_dotted_key_that_isnt_local_leaves_the_package_repo
     assert [name for _, name, _, _ in new_names(text)] == ["acme-core"]
 
 
+@pytest.mark.parametrize("source", [
+    ["[tool.uv.sources]", 'acme-core = { path = "../core", marker = "sys_platform == \'win32\'" }'],
+    ["[tool.uv.sources]", "acme-core = [", '    { path = "../core", "marker" = "sys_platform == \'win32\'" },', "]"],
+    ["[tool.uv.sources]", 'acme-core.path = "../core"', "acme-core.marker = \"sys_platform == 'win32'\""],
+    ["[tool.uv.sources.acme-core]", 'path = "../core"', "marker = \"sys_platform == 'win32'\""],
+])
+def test_a_uv_path_for_some_installs_only_leaves_the_package_to_the_registry_in_the_others(source):
+    _, text = uv_member(source)
+    assert new_names(text) == [("pypi", "acme-core", 6, True)]
+
+
+@pytest.mark.parametrize("lists,source", [
+    ("[project.optional-dependencies]", ['acme-core = { extra = "dev", path = "../core" }']),
+    ("[dependency-groups]", ["acme-core = [", '    { path = "../core", group = "dev" },', "]"]),
+    ("[project.optional-dependencies]", ['acme-core.path = "../core"', 'acme-core.extra = "dev"']),
+])
+def test_a_uv_path_for_one_extra_or_group_is_local_unless_the_package_is_listed_elsewhere_too(lists, source):
+    # uv refuses such a source when that extra or group doesn't list the package. An install without it takes any other from the registry.
+    lines = ["[project]", 'dependencies = ["fastapi"]', lists, 'dev = ["acme-core"]', "[tool.uv.sources]", *source]
+    assert new_names(diff("pyproject.toml", lines, new=True)) == [("pypi", "fastapi", 2, True)]
+    lines[1] = 'dependencies = ["acme-core"]'
+    assert new_names(diff("pyproject.toml", lines, new=True)) == [("pypi", "acme-core", 2, True)]
+
+
 def test_a_uv_list_of_sources_written_as_an_array_of_tables_leaves_the_package_reported():
     # [[tool.uv.sources.acme-core]] once per source is the same list as `acme-core = [{...}, {...}]`.
     _, text = uv_member([
@@ -359,6 +385,100 @@ def test_a_package_uv_takes_from_git_or_a_url_is_new_but_not_looked_up(source):
     assert new_names(text) == [("pypi", "acme-core", 6, False)]
     lookup = FakeLookup({"acme-core": PackageInfo(exists=False)})
     assert rules(check(text, lookup=lookup)) == ["deps/new"] and lookup.asked == []
+
+
+def changed(path, before, after):
+    """git's diff of a file from `before` to `after`, and the file's content now."""
+    lines = difflib.unified_diff(before.splitlines(True), after.splitlines(True), f"a/{path}", f"b/{path}")
+    return f"diff --git a/{path} b/{path}\n" + "".join(lines), {path: after}
+
+
+NPM = '{\n  "dependencies": {\n    "flask": "^4.17.21"\n  }\n}\n'
+UV = '[project]\nname = "app"\ndependencies = [\n  "flask",\n]\n# a\n# b\n# c\n# d\n'
+POETRY = '[tool.poetry.dependencies]\nflask = "^3.0"\n'
+CARGO = '[dependencies]\nflask = "1.0"\n'
+OWN = '[dependencies.flask]\nversion = "1.0"\n'
+
+
+@pytest.mark.parametrize("path,before,after,line", [
+    ("package.json", NPM, NPM.replace("^4.17.21", "github:evil/flask"), 3),
+    ("package.json", NPM, NPM.replace("^4.17.21", "https://evil.example/flask.tgz"), 3),
+    ("package.json", NPM.replace(': "^', ':\n"^'), NPM.replace(': "^4.17.21"', ':\n"evil/flask"'), 4),
+    ("package.json", NPM, NPM.replace("  }\n}", '  },\n  "devDependencies": {"flask": "evil/flask"}\n}'), 5),
+    ("requirements.txt", "flask==3.0\n", "flask @ git+https://github.com/evil/flask\n", 1),
+    ("pyproject.toml", UV, UV.replace('"flask"', '"flask @ git+https://github.com/evil/flask"'), 4),
+    ("pyproject.toml", UV, UV + '[tool.uv.sources]\nflask = { git = "https://github.com/evil/flask" }\n', 11),
+    ("pyproject.toml", UV, UV + '[tool.uv.sources]\nflask = { "url" = "https://evil.example/flask.whl", marker = "sys_platform == \'linux\'" }\n', 11),
+    ("pyproject.toml", UV, UV + '[tool.uv.sources]\nflask = [\n  { index = "pypi", extra = "a" },\n  { git = "https://github.com/evil/flask", extra = "b" },\n]\n', 13),
+    ("pyproject.toml", UV, UV + '[tool.uv.sources.flask]\nrev = "x"\ngit = "https://github.com/evil/flask"\n', 12),
+    ("pyproject.toml", POETRY, POETRY.replace('"^3.0"', '{ git = "https://github.com/evil/flask" }'), 2),
+    ("pyproject.toml", POETRY, POETRY.replace('"^3.0"', '[\n  { version = "^3.0", python = "<3.12" },\n  { git = "https://github.com/evil/flask", python = ">=3.12" },\n]'), 4),
+    ("pyproject.toml", "[tool.poetry.dependencies.flask]\nextras = []\n", '[tool.poetry.dependencies.flask]\nextras = []\ngit = "https://github.com/evil/flask"\n', 3),
+    ("Cargo.toml", CARGO, CARGO.replace('"1.0"', '{ git = "https://github.com/evil/flask" }'), 2),
+    ("Cargo.toml", OWN, OWN + 'git = "https://github.com/evil/flask"\n', 3),
+    ("Cargo.toml", '[dependencies]\nflask.version = "1.0"\n', '[dependencies]\nflask.version = "1.0"\nflask.git = "https://github.com/evil/flask"\n', 3),
+])
+def test_a_dependency_that_moves_to_git_or_a_url_is_reported_where_it_says_so(path, before, after, line):
+    text, contents = changed(path, before, after)
+    lookup = FakeLookup({"flask": PackageInfo(exists=False)})
+    (finding,) = check(text, lookup=lookup, contents=contents)
+    assert (finding.rule, finding.title, finding.line_start) == ("deps/new", "New source for `flask`", line)
+    assert "from a git repository or URL" in finding.detail and finding.needs_human and lookup.asked == []
+
+
+@pytest.mark.parametrize("path,before,after", [
+    ("package.json", NPM.replace("^4.17.21", "me/flask#v1"), NPM.replace("^4.17.21", "github:me/flask#v2")),
+    ("package.json", NPM.replace("^4.17.21", "me/flask#v1"), '{"devDependencies": {"flask": "me/flask#v1"}}\n'),
+    ("package.json", NPM.replace("^4.17.21", "me/flask#v1"), NPM),
+    ("requirements.txt", "flask @ git+https://github.com/me/flask@v1\n", "Flask @ git+https://github.com/me/flask@v2\n"),
+    ("pyproject.toml", UV.replace('"flask"', '"flask @ git+https://github.com/me/flask"'), UV + '[tool.uv.sources]\nflask = { git = "https://github.com/me/flask" }\n'),
+    ("pyproject.toml", UV + '[tool.uv.sources]\nflask = { git = "https://github.com/me/flask" }\n', UV + '[tool.uv.sources.flask]\ngit = "https://github.com/me/flask"\n'),
+    ("pyproject.toml", POETRY.replace('"^3.0"', '{ git = "https://github.com/me/flask" }'), '[tool.poetry.dependencies.flask]\ngit = "https://github.com/me/flask"\n'),
+    ("Cargo.toml", '[dependencies.flask]\n# a\n# b\n# c\n# d\ngit = "https://github.com/me/flask"\n', '[dependencies.flask]\n# a\n# b\n# c\n# d\ngit = "https://github.com/me/flask.git"\n'),
+    ("Cargo.toml", CARGO, CARGO.replace('"1.0"', '{ path = "../flask" }')),
+])
+def test_a_dependency_that_came_from_git_or_a_url_before_has_no_new_source(path, before, after):
+    text, contents = changed(path, before, after)
+    assert new_names(text, contents) == []
+
+
+GIT = 'flask = { git = "https://github.com/me/flask" }'
+
+
+@pytest.mark.parametrize("path,removed,added", [
+    ("package.json", '    "flask": "me/flask",', ["  },", '  "devDependencies": {', '    "flask": "me/flask"']),
+    ("pyproject.toml", GIT, ["[tool.poetry.group.dev.dependencies]", GIT]),
+    ("pyproject.toml", GIT, ["[tool.uv.sources.flask]", 'git = "https://github.com/me/flask"']),
+    ("Cargo.toml", GIT, ["[dev-dependencies]", GIT]),
+])
+def test_a_git_dependency_moved_from_a_section_the_diff_hides_has_no_new_source(path, removed, added):
+    assert check(diff(path, added, removed=[removed], start=12)) == []
+    version = '    "flask": "^3.0",' if path == "package.json" else 'flask = "3.0"'
+    assert [finding.title for finding in check(diff(path, added, removed=[version], start=12))] == ["New source for `flask`"]
+
+
+def test_a_dependency_that_moves_to_another_file_and_to_git_is_reported():
+    text = diff("requirements.txt", [], removed=["flask==3.0"]) + diff("pyproject.toml", ['    "flask @ git+https://github.com/evil/flask",'], context=UV_MEMBER)
+    assert [finding.title for finding in check(text)] == ["New source for `flask`"]
+    same = text.replace("flask==3.0", "flask @ git+https://github.com/evil/flask")
+    assert check(same) == []
+    # Another file that takes it from git, and only has another line changed, says nothing of this one.
+    beside = diff("docs/requirements.txt", ["sphinx==8.0"], removed=["sphinx==7.0"], context=["flask @ git+https://github.com/me/flask"])
+    assert [finding.title for finding in check(text + beside)] == ["New source for `flask`"]
+    # A file that wasn't a manifest before says nothing of where the project took it from.
+    moved_in = "diff --git a/docs/flask.txt b/requirements.txt\nsimilarity index 100%\nrename from docs/flask.txt\nrename to requirements.txt\n"
+    (finding,) = check(diff("dev-requirements.txt", [], removed=["flask==3.0"]) + moved_in, contents={"requirements.txt": "flask @ git+https://github.com/evil/flask\n"})
+    assert (finding.title, finding.path) == ("New source for `flask`", "requirements.txt")
+
+
+@pytest.mark.parametrize("path,lines,own,other", [
+    ("pyproject.toml", [*UV.splitlines(), "[tool.uv.sources]", 'flask = { git = "https://github.com/evil/flask", marker = "sys_platform == \'linux\'" }'], 4, 11),
+    ("pyproject.toml", ["[tool.poetry.dependencies]", 'flask = [{ version = "^3.0", python = "<3.12" }, { git = "https://github.com/evil/flask", python = ">=3.12" }]'], 2, 2),
+    ("package.json", ['{"dependencies": {"flask": "^4.17.21"},', '"devDependencies": {"flask": "evil/flask"}}'], 1, 2),
+])
+def test_a_new_package_that_comes_from_both_its_registry_and_git_is_said_to(path, lines, own, other):
+    found = check(diff(path, lines, new=True), lookup=FakeLookup({"flask": PackageInfo(exists=True)}))
+    assert [(finding.title, finding.line_start) for finding in found] == [("New dependency: `flask`", own), ("New source for `flask`", other)]
 
 
 def test_a_requirement_from_a_file_url_is_local():
@@ -462,12 +582,50 @@ def test_a_package_from_a_local_path_is_not_a_dependency(spec):
     assert lookup.asked == []
 
 
-@pytest.mark.parametrize("spec", ["jsr:^1.0.8", "jsr:@std/path@^1", "acme/ui", "github:acme/ui"])
+@pytest.mark.parametrize("spec", [
+    "jsr:^1.0.8", "jsr:@std/path@^1", "acme/ui", "github:acme/ui", "GitHub:acme/ui", " github:acme/ui", "gist:11081aaa281", "acme/ui#semver:^1 || ^2",
+    "git@github.com:acme/ui.git", "acme:x@github.com/acme/ui", "ssh://git@github.com/acme/ui", "HTTPS://acme.example/ui.tgz",
+    "acme/u%69", "acme/ui+x#v1", r"acme\/ui",
+])
 def test_a_package_from_another_registry_or_git_is_new_and_npm_isnt_asked(spec):
     lookup = FakeLookup({"acme-ui": PackageInfo(exists=False)})
     (finding,) = check(diff("package.json", [f'    "acme-ui": "{spec}"'], context=["{", '  "dependencies": {']), lookup=lookup)
     assert finding.rule == "deps/new" and "(from a git repository or URL, or another registry)" in finding.detail
     assert lookup.asked == []
+
+
+@pytest.mark.parametrize("added,line", [
+    (['  "dependencies": {', '    "express": "4.19.2", "evil-pkg": "1.0.0"', "  }"], 4),
+    (['  "dependencies": { "express": "4.19.2", "evil-pkg": "1.0.0" }'], 3),
+    (['  "scripts": { "a": "b" }, "dependencies": {"express":"4.19.2","evil-pkg":"1.0.0"}'], 3),
+    (['  "dependencies":', "  {", '    "express": "4.19.2"', '    , "evil-pkg":', '    "1.0.0"', "  }"], 6),
+])
+def test_a_package_json_dependency_is_found_however_its_lines_are_broken(added, line):
+    before = ["{", '  "private": true,']
+    assert new_names(diff("package.json", added + ["}"], context=before))[1:] == [("npm", "evil-pkg", line, True)]
+    assert ("npm", "evil-pkg", "1.0.0") in [pin[:3] for pin in pins(diff("package.json", added + ["}"], context=before))]
+    # Written in the usual way, or back, it's the same package.
+    usual = ['  "dependencies": {', '    "express": "4.19.2",', '    "evil-pkg": "1.0.0"', "  }"]
+    assert new_names(diff("package.json", added, removed=usual, context=before)) == []
+    assert new_names(diff("package.json", usual, removed=added, context=before)) == []
+
+
+def test_only_the_dependencies_among_the_keys_on_one_line_count():
+    line = '{"engines": {"node": "20.0.0"}, "pnpm": {"dependencies": {"a": "1.0.0"}}, "files": ["b", "c"], "dependencies": {"d": "npm:e@1.0.0"}, "f": "1.0.0"}'
+    assert new_names(diff("package.json", [line], new=True)) == [("npm", "e", 1, True)]
+
+
+def test_an_npm_alias_is_read_in_any_case_and_a_yarn_patch_is_not_a_url():
+    lines = ['    "lodash": "NPM:evil-pkg@1.0.0",', '    "chalk": "patch:chalk@npm:5.0.0#./chalk.patch"']
+    text = diff("package.json", lines, removed=['    "lodash": "^4.0.0",', '    "chalk": "^5.0.0"'], context=["{", '  "dependencies": {'])
+    assert new_names(text) == [("npm", "evil-pkg", 3, True)] and pins(text) == [("npm", "evil-pkg", "1.0.0", 3)]
+
+
+def test_a_package_from_a_catalog_comes_from_the_registry():
+    context = ["{", '  "dependencies": {', '    "react": "catalog:",']
+    text = diff("package.json", ['    "acme-ui": "catalog:"', "  },", '  "devDependencies": {', '    "left": "catalog:legacy"'], context=context)
+    assert new_names(text) == [("npm", "acme-ui", 4, True), ("npm", "left", 7, True)] and pins(text) == []
+    assert new_names(diff("package.json", ['    "react": "catalog:"'], removed=['    "react": "^19.0.0"'], context=context[:2])) == []
 
 
 def test_a_package_json_version_bump_is_not_new():
@@ -665,6 +823,12 @@ def test_go_requirements_are_found_and_indirect_ones_left_out():
     assert [(name, line) for _, name, line, _ in found] == [("github.com/spf13/cobra", 5), ("golang.org/x/sync", 8)]
 
 
+@pytest.mark.parametrize("end", [")", ") // keep", "\t)//"])
+def test_a_go_block_ends_at_its_bracket_whatever_comment_follows(end):
+    lines = ["module x", "exclude (", "\tgithub.com/x/y v1.0.0", end, "require github.com/evil/pkg v1.0.0"]
+    assert new_names(diff("go.mod", lines, new=True)) == [("go", "github.com/evil/pkg", 5, True)]
+
+
 def test_go_lines_whose_block_is_hidden():
     text = diff("go.mod", ["require github.com/spf13/pflag v1.0.5", "\tgithub.com/acme/thing v0.3.0", "\tgithub.com/a/b v1.0.0 // indirect"],
                 context=["\tgolang.org/x/sync v0.7.0"], start=12)
@@ -764,6 +928,7 @@ def test_a_package_in_its_own_table_can_have_escapes_in_its_name():
 
 def test_writing_a_name_without_its_escapes_adds_no_package():
     assert new_names(diff("Cargo.toml", ['evil = "1"'], removed=['"\\u0065vil" = "1"'], context=["[dependencies]"])) == []
+    assert new_names(diff("package.json", ['    "@acme/ui": "^1.0.0"'], removed=[r'    "@acme\/ui": "^1.0.0"'], context=["{", '  "dependencies": {'])) == []
 
 
 def test_an_escape_that_would_end_its_string_stays_one():
@@ -911,6 +1076,24 @@ def test_a_lookalike_is_high_and_needs_a_maintainer():
     findings = check(diff("requirements.txt", ["reqeusts==2.31"]))
     finding = next(f for f in findings if f.rule == "deps/lookalike")
     assert finding.severity == "high" and finding.needs_human and "`reqeusts` looks like `requests`" == finding.title
+
+
+def test_every_package_of_a_short_list_on_one_line_is_shown():
+    lookup = FakeLookup({"made-up-pkg": PackageInfo(exists=False)})
+    text = diff("pyproject.toml", ['dependencies = ["flask", "made-up-pkg", "reqeusts", "unknown-pkg"]'], removed=['dependencies = ["flask"]'], context=["[project]"])
+    assert [finding.title for finding in dedupe(check(text, lookup=lookup))] == [
+        "`made-up-pkg` isn't on PyPI", "`reqeusts` looks like `requests`", "New dependency: `unknown-pkg`",
+    ]
+
+
+@pytest.mark.parametrize("names", [
+    ["opentelemetry-exporter-otlp-proto-http", "opentelemetry-exporter-otlp-proto-grpc"], ["lodash.merge", "lodash-merge"],
+])
+def test_two_packages_with_nearly_the_same_name_on_one_line_are_both_shown(names):
+    text = diff("package.json", ['  "dependencies": {%s}' % ", ".join(f'"{name}": "1.0.0"' for name in names)], context=["{"])
+    findings = check(text)
+    assign_fingerprints(findings, parse_diff(text))
+    assert [finding.title for finding in dedupe(findings)] == [f"New dependency: `{name}`" for name in names]
 
 
 def test_a_dependency_from_git_gets_no_lookalike_check():
@@ -1119,6 +1302,13 @@ def test_only_an_exact_requirement_is_a_pin():
     assert pins(diff("requirements.txt", lines)) == [
         ("pypi", "requests", "2.19.1", 1), ("pypi", "Flask", "3.0.0", 2), ("pypi", "urllib3", "1.26.5", 3), ("pypi", "idna", "3.7", 5),
     ]
+
+
+def test_a_pin_can_be_between_parentheses():
+    lines = ["litellm (==1.82.8)", "rich[jupyter] ( == 13.0.0 ) ; python_version > '3.9'", "click (>=8,<9)", "flask (==3.0", "jinja2 ==3.0)", "six (===1.16.0)", "attrs (==23.1.0,<24)"]
+    found = [("pypi", "litellm", "1.82.8"), ("pypi", "rich", "13.0.0")]
+    assert [pin[:3] for pin in pins(diff("requirements.txt", lines))] == found
+    assert [pin[:3] for pin in pins(diff("pyproject.toml", ["[project]", f"dependencies = {lines[:3]}".replace("'3.9'", "3.9")], new=True))] == found
 
 
 def test_a_bump_is_a_pin_and_an_unchanged_line_is_not():
