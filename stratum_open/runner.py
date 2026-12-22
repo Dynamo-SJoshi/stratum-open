@@ -374,7 +374,10 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     # A file past the size limit isn't sent again until it changes, so the summary goes on naming it.
     rest = {p for p, f in by_path.items() if p not in read and p not in left and sendable(f, policy.ignored)}
     omitted = [p for p in dict.fromkeys(state.omitted + (packed.omitted if packed else [])) if p in rest]
-    omitted_more = min(state.omitted_more, len(rest) - len(omitted)) if incremental or not reads else 0
+    # Nor is one read only in part. `same`: those not sent this time, and unchanged since the last review.
+    same = (rest | set(unread)) - set(omitted) - engine.unread - (set(paths) if since is None else since)
+    clipped = read_in_part(result, large) + [p for p in state.clipped if p in same]
+    omitted_more = min(state.omitted_more, len(rest.difference(omitted, clipped))) if incremental or not reads else 0
     # A file not sent this time keeps its count; one whose call failed some other way, too.
     unread_tries = [counted.get(p, tries.get(p, 0)) for p in unread]
     stopped = [p for p, n in zip(unread, unread_tries) if n >= MAX_UNUSABLE_TRIES] if ctx.model is not None else []
@@ -463,7 +466,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
 
     coverage = _large_coverage(large) + _coverage(result, incremental, changed - retried if changed is not None else None, state.head, files,
                                                  contents or {}, retried & read, engine.unread, policy=policy, omitted=omitted, omitted_more=omitted_more,
-                                                 large=large) + engine.check_notes
+                                                 clipped=clipped, large=large) + engine.check_notes
     if instructions:
         coverage.append(instructions)
     if logic:
@@ -522,16 +525,17 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
               if f.no_diff and not policy.ignored(f.path) and extension(f.path) not in BINARY_EXTENSIONS]
     while unsent and len(json.dumps(unread + unsent)) > MAX_UNREAD_BYTES:
         unsent = unsent[:len(unsent) // 2]
-    named = omitted
-    while named and len(json.dumps(unread + unsent + named)) > MAX_UNREAD_BYTES:
+    # The files read in part go first. Those of either kind with no room are counted in `omitted_more`.
+    due, named = state.unread if keep_head else unread + unsent, clipped + omitted
+    while named and len(json.dumps(due + named)) > MAX_UNREAD_BYTES:
         named = named[:len(named) // 2]
     new_state = publish.State(
         head=state.head if keep_head else head,
         reviewed=head if retry else state.reviewed,
         base=state.base if keep_head else base,
-        unread=state.unread if keep_head else unread + unsent,
+        unread=due,
         tries=state.tries if keep_head else unread_tries + [0] * len(unsent),
-        omitted=named, omitted_more=omitted_more + len(omitted) - len(named),
+        clipped=named[:len(clipped)], omitted=named[len(clipped):], omitted_more=omitted_more + len(clipped) + len(omitted) - len(named),
         findings=saved, cut=len(findings) + len(covered) > publish.MAX_STATE_FINDINGS or bool((state.cut or state.lost is not False) and no_diff),
         lost=any(f["source"] == "model" and not f.get("covered") for f in saved[publish.MAX_STATE_FINDINGS:]) or (partial or keep_head) and state.lost,
         # "", so the next run that can ask the model does: it's off, or all that was due is too big to send.
@@ -1023,15 +1027,16 @@ def not_read(who: str, files: list[FileDiff], contents: dict[str, str], policy: 
 def _coverage(result: ReviewResult | None, incremental: bool, changed: set[str] | None, previous_head: str, files: list[FileDiff],
               contents: dict[str, str], read_again: set[str] = frozenset(), unread: set[str] = frozenset(),
               policy: Policy | None = None, omitted: list[str] | None = None, omitted_more: int = 0,
-              large: LargeReview | None = None) -> list[str]:
+              clipped: list[str] | None = None, large: LargeReview | None = None) -> list[str]:
     """`changed`: the files changed since `previous_head`; `contents`: the
     files' text, for what the checks couldn't read; `read_again`: the ones the
     last review couldn't read that the model read this time; `unread`: the
     ones whose call failed or was cut off this time; `policy`: for the checks
     that run only when it says so; `omitted`: the files past the size limit in
     this review and the ones before it (this one's alone when not given), and
-    `omitted_more`: about how many more there are; `large`: the per-file calls,
-    which can have read what the chunked review didn't."""
+    `omitted_more`: about how many more there are; `clipped`: the files read in
+    part; `large`: the per-file calls, which can have read what the chunked
+    review didn't."""
     from stratum_open.checks import actionlint, bandit, moved_in, ruff, shellcheck
 
     lines = []
@@ -1063,9 +1068,7 @@ def _coverage(result: ReviewResult | None, incremental: bool, changed: set[str] 
                 lines.append(f"Stratum sent the model {sent}, but it didn't answer"
                              + (", so they weren't reviewed." if missed == len(paths) else f", so {missed} of them got no review." if missed else "."))
         omitted = packed.omitted if omitted is None else omitted
-    # A call that failed read nothing, but a file's own call can have read its first part.
-    clipped = result.packed.clipped if result and result.ran else [f.path for f in large.files if f.clipped and f.status == "reviewed"] if large else []
-    lines += not_sent(clipped, omitted or [], omitted_more)
+    lines += not_sent(clipped or [], omitted or [], omitted_more)
     lines.append(f"The checks ran on {'the' if len(files) == 1 else 'all'} {_files(len(files))} changed.")
     moved = [f.path for f in files if moved_in(f) and f.path in contents]
     unchecked = sum(unreadable(f, policy or Policy()) and f.path not in moved for f in files)
@@ -1082,6 +1085,17 @@ def _coverage(result: ReviewResult | None, incremental: bool, changed: set[str] 
             if left_out:
                 lines.append(_left_out_line(name, tool, left_out, contents))
     return lines
+
+
+def read_in_part(review: ReviewResult | None, large: LargeReview | None) -> list[str]:
+    """The files too big for one call that no call read whole, of those the
+    model read this time. A call that failed read nothing."""
+    read = [(f.path, f.clipped) for f in large.files if f.status == "reviewed"] if large else []
+    if review and review.packed:  # None after a bug of ours
+        chunks = zip(review.packed.chunk_paths, (c for c in review.calls if not c.get("pass")))  # the other passes read the same chunks
+        read += [(path, path in review.packed.clipped) for paths, call in chunks if not call.get("error") for path in paths]
+    whole = {path for path, clipped in read if not clipped}
+    return list(dict.fromkeys(path for path, _ in read if path not in whole))
 
 
 def not_sent(clipped: list[str], omitted: list[str], more: int = 0) -> list[str]:
