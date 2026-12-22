@@ -25,7 +25,7 @@ from stratum_open.util import redact, retry_after
 RETRY_STATUSES = {408, 429, 500, 502, 503, 504}
 # A server refusing the request itself (too big for its context, say): sending the same input again gets the same.
 REFUSED_STATUSES = {400, 413, 422}
-_FENCE_ANYWHERE = re.compile(r"```[a-zA-Z]*[ \t]*\n(.*?)\n[ \t]*```", re.DOTALL)
+_FENCE_ANYWHERE = re.compile(r"```[a-zA-Z]*[ \t]*\n(?:(.*?)\n[ \t]*```|.*)", re.DOTALL)  # no group: a fence that never closes
 _TRAILING_COMMA = re.compile(r",\s*([}\]])")
 
 
@@ -340,7 +340,7 @@ def repair_text(text: str) -> str:
     return text.replace("�", "")
 
 
-_FILLED = r'"%s"\s*:\s*\[?\s*(?=\{)'  # a key that holds an object, in a list or without one
+_FILLED = r'"%s"\s*:\s*+\[?\s*(?=\{)'  # a key that holds an object, in a list or without one
 
 
 def parse_json(text: str, key: str = "") -> Any | None:
@@ -354,7 +354,7 @@ def parse_json(text: str, key: str = "") -> Any | None:
     if not isinstance(text, str):
         return None
     text = repair_text(text).strip()
-    blocks = [m.group(1) for m in _FENCE_ANYWHERE.finditer(text) if "{" in m.group(1)] + [text]
+    blocks = [m.group(1) for m in _FENCE_ANYWHERE.finditer(text) if "{" in (m.group(1) or "")] + [text]
     decoder = json.JSONDecoder()
     other: dict | None = None
     for block in blocks:
@@ -371,7 +371,7 @@ def parse_json(text: str, key: str = "") -> Any | None:
                 try:
                     decoded, _ = decoder.raw_decode(candidate)
                     break
-                except ValueError:
+                except (ValueError, RecursionError):
                     continue
             if decoded is None:
                 break
@@ -382,9 +382,17 @@ def parse_json(text: str, key: str = "") -> Any | None:
             start = block.find("{", start + 1)
         end = block.rfind("}")
         if start >= 0 and start < end:
+            near = block[start: end + 1]
             try:
-                value = yaml.safe_load(block[start: end + 1])
-            except yaml.YAMLError:
+                depth = 0
+                for event in yaml.parse(near):
+                    depth += isinstance(event, yaml.CollectionStartEvent) - isinstance(event, yaml.CollectionEndEvent)
+                    # JSON has no aliases, and nested ones can stand for far more than the reply holds. Deep nesting
+                    # is slow to read as YAML and ends in a RecursionError; an answer has three or four brackets open.
+                    if isinstance(event, yaml.AliasEvent) or depth > 50:
+                        raise yaml.YAMLError
+                value = yaml.safe_load(near)
+            except Exception:  # not only YAMLError: a date like 2024-13-45, `!!int ''`, `!!bool x`
                 value = None
             if isinstance(value, dict) and value and (not key or key in value or other is None):
                 return value
@@ -417,7 +425,7 @@ def salvage(text: str) -> dict[str, Any] | None:
                 break
             try:
                 item, index = decoder.raw_decode(text, index)
-            except ValueError:
+            except (ValueError, RecursionError):
                 break
             if isinstance(item, dict):
                 findings.append(item)
