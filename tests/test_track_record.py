@@ -4,7 +4,11 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from fakes import FakeGitHub
+from stratum_open.github.api import GitHubError
+from stratum_open.policy import parse_policy
 from stratum_open.repo.history import recent_commits
+from stratum_open.runner import Context, record_for
 from stratum_open.track_record import author_identity, build_records
 
 NOW = datetime(2026, 11, 1, tzinfo=timezone.utc)
@@ -164,6 +168,64 @@ def test_what_isnt_a_follow_up(repo, subject, day):
     repo.squash(31, subject, email=BOB, day=day)
 
     assert records(repo)["alice"].strikes == []
+
+
+LINK = "https://github.com/acme/widget"
+
+
+@pytest.mark.parametrize(
+    "subject, body",
+    [
+        ("chore(release): 1.4.0", f"### Bug Fixes\n\n* crash ([#29]({LINK}/issues/29))\n\n### Features\n\n* parse dates ([#30]({LINK}/issues/30))"),
+        ("Bump left-pad (#41)", f'<li>Fixes a crash (<a href="{LINK}/issues/30">#30</a>)</li>'),  # another project's #30
+        ("Bump left-pad (#41)", f'<li>Fixes a crash <a href="{LINK}/issues/30"><code>#30</code></a></li>'),
+        ("Release 1.4.0", f"- Fix a crash [`#29`]({LINK}/pull/29)\n- Parse dates [`#30`]({LINK}/pull/30)"),
+        ("Release 1.4.0", f"- Fix a crash ([#29])\n- Parse dates ([#30])\n\n[#30]: {LINK}/pull/30"),
+        ("Release 1.4.0", "- Parse dates (#30)\n- Fix a crash (#29)\n"),
+        ("Release 1.4.0", "- Fix a crash (#29).\n- Parse dates, in two parts (#28, #30)."),
+        ("Release 1.4.0", "Fixes:\r\n\r\n* Parse dates @alice (#30)\r\n\r\nThanks!"),
+    ],
+)
+def test_release_notes_dont_count_against_the_prs_they_list(repo, subject, body):
+    repo.squash(30, "Parse dates", email=ALICE, day=10)
+    repo.commit(f"{subject}\n\n{body}", day=12)
+
+    assert records(repo)["alice"].strikes == []
+
+
+@pytest.mark.parametrize("body", ["This broke in #30.", "* Fix the timezone bug from #30\n* Tidy", "- #30 took the wrong timezone (see the test)",
+                                  "* Fix the timezone bug from #30 (#29)", "The timezone was lost in the new parser (#30)"])
+def test_a_fix_that_names_the_pr_in_its_body_counts(repo, body):
+    repo.squash(30, "Parse dates", email=ALICE, day=10)
+    repo.squash(31, "Fix the timezone", email=BOB, day=12, body=body)
+
+    assert [(s.pr.number, s.kind) for s in records(repo)["alice"].strikes] == [(30, "follow-up")]
+
+
+def test_a_number_a_merged_in_commit_brings_isnt_a_pr_here(repo):
+    """A fork that merges upstream brings in commits titled with upstream's PR numbers, and upstream's reverts."""
+    repo.squash(30, "Parse dates", email=ALICE, day=10)
+    repo.merge(40, "Sync", "sync", [(BOB, "Fix a crash (#30)"), (BOB, 'Revert "Drop Python 2" (#77)\n\nReverts upstream/lib#30')], day=12)
+    assert records(repo)["alice"].strikes == []
+
+    repo.squash(41, "Undo the dates", email=BOB, day=13, body="Reverts acme/widget#30")  # GitHub's description of a revert PR
+    assert [(s.pr.number, s.kind) for s in records(repo)["alice"].strikes] == [(30, "revert")]
+
+
+def test_a_login_someone_gave_up_doesnt_bring_their_record(repo):
+    """Alice renamed her account to alice2, and a newcomer took the name `alice`."""
+    repo.squash(30, "Parse dates", email=ALICE, day=10)
+    gh = FakeGitHub(diff="")
+    ctx = Context(gh=gh, policy=parse_policy("track_record:\n  window_days: 36500\n"), model=None, bot="stratum[bot]", checkout=repo.path)
+
+    gh.commit_emails = lambda login: {ALICE} if login == "alice2" else set()
+    assert [len(record_for(ctx, login).merged) for login in ("alice", "alice2")] == [0, 1]
+
+    def down(login):
+        raise GitHubError(502, "Bad gateway")
+
+    gh.commit_emails = down
+    assert len(record_for(ctx, "alice").merged) == 1  # all there is to go by
 
 
 def test_a_pr_never_counts_against_itself(repo):

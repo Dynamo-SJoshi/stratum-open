@@ -64,7 +64,12 @@ job running at that moment writes is deleted when it ends.
 
 When a repo is renamed or moved to another owner, and the App is installed on
 it there, the next daily purge moves its rows to the new name and deletes the
-clone under the old one.
+clone under the old one. An uninstall before that purge doesn't find them, and
+one while the server is down isn't seen at all. Then the clone and the rows stay
+with no time limit, except the job log's 14 days, until you run
+`stratum-open data delete --repo owner/name --all` with the name they're under
+and delete that repo's folder in `STRATUM_WORKDIR`. That leaves one
+`vote_resets` row, with the repo's name and the time.
 
 ## Stored fields
 
@@ -197,6 +202,8 @@ A track record is about a person, so whenever records are on:
 
 A merged PR counts against its author when its merge commit is reverted, or
 when a commit landing within 14 days references it (`#123`) with "fix", "fixes"
-or "follow-up". Maintainers can keep a commit out of every record with a
+or "follow-up". Release notes don't count against the PRs they list: a number
+written as a link or as code, or in brackets at the end of a title or a list
+item, isn't a reference. Maintainers can keep a commit out of every record with a
 `Stratum-Record: ignore` trailer, for example on a revert made for an unrelated
 reason. `track_record.exclude` stops a record being built for a login or email.
