@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import subprocess
 from dataclasses import dataclass, field, replace
 from typing import Any, Callable
@@ -25,9 +26,9 @@ from stratum_open.findings import Finding, placeable, rank, risk_score
 from stratum_open.github import feedback, publish
 from stratum_open.github.api import GitHub, GitHubError
 from stratum_open.model import Model
-from stratum_open.policy import Policy, endpoint_off, load_policy, matches_any
+from stratum_open.policy import Policy, endpoint_off, load_policy, matches_any, plain_path
 from stratum_open.profiles import model_settings_line
-from stratum_open.review import ReviewResult, _worse
+from stratum_open.review import GUIDANCE_CHARS, ReviewResult, _worse
 from stratum_open.review_large import LargeReview
 from stratum_open.sarif import TOOL as SARIF_TOOL
 from stratum_open.storage import NullStorage, Storage
@@ -61,6 +62,7 @@ class Context:
     policy: Policy
     model: Model | None
     bot: str  # the login Stratum posts as
+    default_branch: str = "main"  # what `policy` and the files `review.instruction_files` names are read from
     storage: Storage = field(default_factory=NullStorage)
     checkout: str | None = None  # a trusted checkout of the default branch, with history
     # A checkout of the PR's head, for the checks that build its code (checks.go_vet, checks.clippy).
@@ -98,6 +100,39 @@ class Outcome:
 def load_context_policy(gh: GitHub, default_branch: str) -> Policy:
     """Rules come from the default branch only, never from the PR."""
     return load_policy(lambda path: gh.file_text(path, default_branch))
+
+
+def read_instructions(policy: Policy, read: Callable[[str], str | None], where: str) -> tuple[str, str]:
+    """The text of `review.instruction_files`, for `analyze`'s `guidance`, and
+    a line saying what it holds of each. `read(path)` gives a file's text at
+    `where`, the default branch: never the PR's head, since these steer the review."""
+    from stratum_open.checks.common import looks_binary
+
+    guidance, said = "", []
+    for path in policy.review.instruction_files:
+        room = GUIDANCE_CHARS - len(guidance) - len(f"From {path}:\n")
+        if room <= 0:
+            said.append(f"`{path}`, left out (those before it took all the room)")
+            continue
+        text, at = read(path), path
+        for _ in range(5):  # a link may lead to another, or around in a circle
+            if not text or "\n" in text or len(text) > 255:
+                break
+            # It may be a symlink: GitHub's API follows one, while GitLab's and git give the path it holds.
+            at = posixpath.normpath(posixpath.join(posixpath.dirname(at), text))
+            target = read(at) if plain_path(at) else None
+            if target is None and len(text.split()) > 1:
+                break  # words, not a path: a file of one line
+            text = target
+        else:
+            text = None
+        text = (text or "").strip()
+        if not text or looks_binary(text) or len(text) > MAX_MOVED_BYTES:
+            said.append(f"`{path}`, not used (it's missing, empty, binary, over 1 MB or a broken link there)")
+            continue
+        guidance += f"From {path}:\n{text[:room]}\n\n"
+        said.append(f"`{path}`" + (f", only its first {room:,} of {len(text):,} characters" if len(text) > room else ""))
+    return guidance, f"The project's instruction files, as they are on `{where}`: {'; '.join(said)}."
 
 
 def skip_reason(pull: dict, action: str | None, policy: Policy) -> str | None:
@@ -253,13 +288,20 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     # Whether the profile shows code around each hunk, so the files' text is worth fetching.
     around = ctx.model is not None and effective_policy(ctx.policy, ctx.model)[0].review.context_lines > 0
     contents = _contents(ctx, files, head, around=around)
+    guidance, instructions = "", ""
+    if ctx.policy.review.instruction_files and reads and any(changed is None or f.path in changed for f in sent):
+        try:
+            guidance, instructions = read_instructions(
+                ctx.policy, lambda path: gh.file_text(path, ctx.default_branch, max_bytes=MAX_MOVED_BYTES), ctx.default_branch)
+        except GitHubError as exc:
+            problems.append(f"Couldn't read the project's instruction files ({exc.status}), so the model reviewed without them.")
     ignored = set(state.ignored) | set(learned.fingerprints if learned else ())
     ignored_rules = set(state.ignored_rules) | set(muted) | set(learned.rules if learned else ())
     engine = analyze(
         title=pull.get("title") or "", description=pull.get("body") or "", files=files, policy=review_policy, model=ctx.model,
         contents=contents, lookup=ctx.lookup, only_paths=changed if retry else set(), first=retried, worktree=worktree_for(ctx, pull),
         previous=state.findings,
-        notes=notes, hotspots=hotspots, file_notes=file_notes, extra_findings=boundary,
+        notes=notes, hotspots=hotspots, guidance=guidance, file_notes=file_notes, extra_findings=boundary,
         exclude_fingerprints=ignored, exclude_rules=ignored_rules,
         log=(lambda prompt, reply: ctx.storage.record_job(gh.repo, number, "prompt", "logged", prompt_log=f"{prompt}\n\n---\n\n{reply}")),
     )
@@ -414,6 +456,8 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
 
     coverage = _large_coverage(large) + _coverage(result, incremental, changed - retried if changed is not None else None, state.head, files,
                                                  contents or {}, retried & read, engine.unread, policy=policy) + engine.check_notes
+    if instructions:
+        coverage.append(instructions)
     if logic:
         coverage.append("The logic pass is on for this PR, since a coding agent likely wrote it (`review.agent_prs_logic_pass`).")
     if ctx.model is not None:

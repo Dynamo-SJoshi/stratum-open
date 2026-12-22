@@ -23,7 +23,7 @@ from pathlib import Path
 import requests
 
 from stratum_open import __version__
-from stratum_open.diff import parse_diff
+from stratum_open.diff import parse_diff, sendable
 from stratum_open.findings import SEVERITIES, Finding, severity_rank
 from stratum_open.github.api import API, GitHubError
 from stratum_open.model import model_from_policy, with_env_off
@@ -178,7 +178,7 @@ def _review(args) -> int:
     _policy_notes(policy)
     bot = os.environ.get("STRATUM_BOT_LOGIN") or ((gh.get("/user") or {}).get("login") if args.post else "")
     ctx = Context(
-        gh=gh, policy=policy, model=None if args.no_model else model_from_policy(policy), bot=bot or "-",
+        gh=gh, policy=policy, model=None if args.no_model else model_from_policy(policy), bot=bot or "-", default_branch=default_branch,
         checkout=args.checkout, history_ref=checkout_ref(args.checkout, default_branch) if args.checkout else "HEAD",
         lookup=PackageLookup(), log=lambda line: print(line, file=sys.stderr),
     )
@@ -245,7 +245,13 @@ def local_review(base: str, *, make_model=model_from_policy, no_build: str = "",
     from stratum_open.repo.boundaries import boundary_findings
     from stratum_open.repo.removed_names import removed_name_findings
     from stratum_open.repo.unknown_names import unknown_name_findings
-    from stratum_open.runner import MAX_MOVED_BYTES, not_read, read_contents, to_read
+    from stratum_open.runner import (
+        MAX_MOVED_BYTES,
+        not_read,
+        read_contents,
+        read_instructions,
+        to_read,
+    )
 
     try:
         # The flags keep out what the user's git config can change: an external
@@ -291,11 +297,16 @@ def local_review(base: str, *, make_model=model_from_policy, no_build: str = "",
     if staged and lookup is not None:
         lookup = _LookupBudget(lookup)
     names_dir, notes = _name_checks_dir(policy, top, staged=staged, read=set(contents))
+    guidance = ""
+    if model is not None and policy.review.instruction_files and any(sendable(f, policy.ignored) for f in files):
+        # On BASE, like the policy that names them: nothing under review is there.
+        guidance, line = read_instructions(policy, lambda path: _git_or_none(".", "cat-file", "blob", f"{base}:{path}"), base)
+        notes.append(line)
     result = analyze(
         worktree=Worktree(top, no_build) if no_build else _local_worktree(policy, files, top, staged=staged),
         title="" if staged else _git(".", "log", "-1", "--format=%s").strip(),
         description="" if staged else _git(".", "log", "-1", "--format=%b").strip(),
-        files=files, policy=policy, model=model, contents=contents or None, lookup=lookup,
+        files=files, policy=policy, model=model, contents=contents or None, lookup=lookup, guidance=guidance,
         # The working tree is HEAD, the change itself: the module baseline comes from where it branched off.
         extra_findings=boundary_findings(files, policy, ".", ref=(_git_or_none(".", "merge-base", base, "HEAD") or base).strip())
         # ... while a name is looked for in the modules as they'll be, which the working tree is when _name_checks_dir says so.
