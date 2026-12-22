@@ -110,9 +110,13 @@ class State:
     reviewed: str = ""
     base: str = ""  # the base branch of the diff read up to `head`; "" in an older release's state
     # The model's findings, and the checks' that take a registry's or OSV's answer, with "snippet". Then, with "covered", those
-    # left out for another on the same lines, and whether they were on the PR before that ("reported"). Last, the other checks'.
+    # left out for another on the same lines, or as ignored, muted or not shown by the policy, and whether they were on the PR
+    # before that ("reported"). Last, the other checks'.
     findings: list[dict[str, Any]] = field(default_factory=list)
     cut: bool = False  # `findings` isn't all of them: there was no room, or an older release, which saved fewer, wrote it
+    # Some that the model found, and that were shown, have had no room since it last read every file. None: an older
+    # release wrote it, which doesn't say.
+    lost: bool | None = False
     # What the model said of the PR as a whole, as in `Summary`; "" when it hasn't answered. `said_of`: a hash
     # of what it said it of (the title, the description, and the diff of the files it can be sent).
     said_of: str = ""
@@ -127,6 +131,8 @@ class State:
     # an answer that was cut off or wasn't the JSON asked for. A list, not a map, to keep the
     # comment small; it's dropped on decode when it doesn't match `unread`.
     tries: list[int] = field(default_factory=list)
+    omitted: list[str] = field(default_factory=list)  # paths the model hasn't read, as past the review's size limit
+    omitted_more: int = 0  # about how many more of them there are, that had no room
 
     def tries_by_path(self) -> dict[str, int]:
         return dict(zip(self.unread, self.tries)) if len(self.tries) == len(self.unread) else {}
@@ -152,6 +158,7 @@ class State:
                 base=str(data.get("base") or ""),
                 findings=[f for f in data.get("findings", []) if isinstance(f, dict)],
                 cut=bool(data.get("cut", True)),
+                lost=data["lost"] if isinstance(data.get("lost"), bool) else None,
                 said_of=str(data.get("said_of") or ""),
                 model_summary=str(data.get("model_summary") or ""),
                 matches_description=str(data.get("matches_description") or ""),
@@ -161,6 +168,8 @@ class State:
                 triage=data.get("triage") if isinstance(data.get("triage"), dict) else {},
                 unread=[str(x) for x in data.get("unread", []) if isinstance(x, str)],
                 tries=[n for n in data.get("tries", []) if isinstance(n, int) and not isinstance(n, bool) and n >= 0],
+                omitted=[str(x) for x in data.get("omitted", []) if isinstance(x, str)],
+                omitted_more=int(data.get("omitted_more") or 0),
             )
         except (ValueError, TypeError, AttributeError):
             return cls()
@@ -361,6 +370,23 @@ def _new_hint(body: str) -> str:
     return head + sub + tail.replace(OLD_HINT, HINT, 1) if sub else body
 
 
+def move_threads(gh: GitHub, threads: list[dict], moved: dict[str, str], *, bot: str, log=lambda line: None) -> None:
+    """Give a comment whose finding moved with its file the finding's new
+    fingerprint (`engine.follow`), on GitHub and in `threads`, so it stays that
+    finding's comment, with its replies and votes."""
+    for thread in threads:
+        fp, root = thread_fingerprint(thread, bot), thread["comments"][0]
+        if fp not in moved:
+            continue
+        body = root["body"].replace(fp, moved[fp])  # in its marker, and in the hint that names it (`FINGERPRINT_HINT`)
+        try:
+            gh.edit_review_comment(root["id"], body)
+        except GitHubError as exc:
+            log(f"couldn't move a finding's comment along with its file: {exc}")
+            continue
+        root["body"] = body
+
+
 def update_threads(gh: GitHub, number: int, threads: list[dict], gone: dict[str, str], *, bot: str,
                    log=lambda line: None) -> int:
     """Close Stratum's open threads whose finding is gone, saying why, and
@@ -519,7 +545,9 @@ def render_summary(summary: Summary, state: State) -> str:
     body = SUMMARY_MARKER + "\n" + unmarked("\n".join(lines))
     encoded = state.encode()
     while len(body) + len(encoded) > COMMENT_LIMIT and state.findings:
-        state.findings, state.cut = state.findings[: min(len(state.findings), MAX_STATE_FINDINGS) - 1], True
+        state.findings, state.cut = state.findings[:MAX_STATE_FINDINGS], True
+        dropped = state.findings.pop()
+        state.lost = dropped.get("source") == "model" and not dropped.get("covered") or state.lost
         encoded = state.encode()
     return body[: COMMENT_LIMIT - len(encoded) - 1] + "\n" + encoded
 

@@ -22,6 +22,8 @@ from __future__ import annotations
 
 import traceback
 from dataclasses import dataclass, field, replace
+from functools import cache
+from os.path import commonprefix
 from typing import Any, Callable, Collection, Sequence
 
 from stratum_open import __version__
@@ -42,7 +44,7 @@ PATH_RULES = ("paths/always-human", "agents/instructions", "heuristic/auth-path"
 class EngineResult:
     findings: list[Finding]
     gone: dict[str, str]  # fingerprint -> why a finding from the last review is no longer reported, or why one found now isn't
-    excluded: list[Finding]  # findings dropped by exclude_fingerprints / exclude_rules
+    excluded: list[Finding]  # findings dropped by exclude_fingerprints / exclude_rules, or from `previous` as the policy no longer shows them
     review: ReviewResult | None  # the model's part; None when it didn't run
     policy: Policy  # the policy as applied, profile defaults included
     profile: str
@@ -167,7 +169,8 @@ def analyze(
     reviewed_now |= set(large.reviewed) if large else set()
     reviewed_now -= unread
     carried, gone = carry(previous or [], files, {f.fingerprint for f in found if f.rule not in exclude_rules}, reviewed_now)
-    for finding in [f for f in carried if f.source == "model" and not shown(f, policy)]:  # the policy's bar may have risen since
+    below = [f for f in carried if f.source == "model" and not shown(f, policy)]  # the policy's bar may have risen since
+    for finding in below:
         carried.remove(finding)
         if severity_rank(finding.severity) < severity_rank(policy.review.min_severity):
             gone[finding.fingerprint] = f"Hidden: this project shows the model's findings from {policy.review.min_severity} severity up."
@@ -193,7 +196,7 @@ def analyze(
                 and not any(unreadable(f, policy) for f in files))
     total = score(kept, bonus) if score is not None else max(0, min(100, risk_score(kept) + bonus))
     verdict = conclusion(kept, total, complete) if conclusion is not None else default_conclusion(kept, complete, policy, total)
-    return EngineResult(kept, gone, excluded, result, policy, profile, profile_why, total, verdict, complete, large=large,
+    return EngineResult(kept, gone, excluded + below, result, policy, profile, profile_why, total, verdict, complete, large=large,
                         unread=unread, model_settings=model_settings, check_notes=check_notes, found=found, unanswered=unanswered)
 
 
@@ -333,8 +336,67 @@ def carry(prior: list[dict], files: list[FileDiff], current: set[str], reviewed_
         elif file.path in reviewed_now:
             gone[fp] = "Resolved: the model no longer finds this after the latest changes."
             continue
+        elif not sendable(file):  # no model is ever sent it to say so
+            gone[fp] = "Resolved: the PR deletes this file, or no longer changes its content."
+            continue
         carried.append(finding)
     return carried, gone
+
+
+def follow(prior: list[dict], files: list[FileDiff], changed: set[str] | None, ignored: Callable[[str], bool],
+           read: Callable[[str], str | None]) -> dict[str, str]:
+    """Moves the prior findings of a file that left the diff to the file it is
+    now: the one git says it was renamed to, or a new one that has the code and
+    much of the old file (of those `changed` since the last review, when that's
+    known), the one with the most similar path if several do. Never one the
+    model isn't sent, such as an `ignored` one. `read` gives a file's text at
+    the last review, or None. Changes `prior` in place. A path is part of a
+    fingerprint, so this returns the new ones by the old ones."""
+    here = {f.path for f in files if f.status != "deleted"} | {f.old_path for f in files if f.no_diff}  # `carry` moves those itself
+    left = [data for data in prior if data.get("path") and data["path"] not in here]
+    if not left:
+        return {}
+    candidates = [f for f in files if (f.status == "added" or f.old_path) and sendable(f, ignored)]
+    renamed = {f.old_path: f for f in candidates if f.old_path}
+    # With each file's text, to pass over at once those without the first line of the code: a PR can move thousands.
+    new = [(f, "\n".join(map(_norm, f.new_side().values()))) for f in candidates if changed is None or f.path in changed]
+    read = cache(read)
+
+    @cache
+    def alike(old: str, text: str) -> bool:
+        """Whether more than half the lines of one are in the other: it moved, was split or was merged. A line like `return None` is in many files."""
+        before = read(old)
+        if before is None:
+            return True
+        a, b = ({line for line in map(_norm, side.split("\n")) if line} for side in (before, text))
+        return 2 * len(a & b) > min(len(a), len(b))
+
+    saved, moved = {data.get("fingerprint") for data in prior}, {}
+    for data in left:
+        old = data["path"]
+        try:
+            finding = Finding.from_dict(data)
+        except (TypeError, ValueError):  # as in `carry`
+            continue
+        snippet = data.get("snippet") if isinstance(data.get("snippet"), str) else ""
+        start = _norm(snippet.strip().split("\n")[0])
+        options = [renamed[old]] if old in renamed else sorted(
+            (f for f, text in new if start and start in text and alike(old, text)),
+            key=lambda f: -len(commonprefix([f.path, old])) - len(commonprefix([f.path[::-1], old[::-1]])))
+        file, lines = next(((f, at) for f in options if (at := _where_now(finding, snippet, f))), (renamed.get(old), None))
+        if file is None:
+            continue
+        finding.path = file.path
+        if lines:
+            finding.line_start, finding.line_end = lines
+        if lines or finding.line_start is None:  # else its code has changed too, and `carry` closes it
+            fp = fingerprint(finding, {file.path: file})
+            if fp in saved:  # that file has the same finding: this one goes with its own file
+                continue
+            saved.add(fp)
+            moved[finding.fingerprint] = data["fingerprint"] = fp
+        data.update(path=finding.path, line_start=finding.line_start, line_end=finding.line_end)
+    return moved
 
 
 def _where_now(finding: Finding, snippet: str, file: FileDiff) -> tuple[int, int] | None:
@@ -352,7 +414,7 @@ def _where_now(finding: Finding, snippet: str, file: FileDiff) -> tuple[int, int
             continue
         for end, _ in reversed(code[at:at + finding.line_end - finding.line_start + 1]):
             here = replace(finding, line_start=code[at][0], line_end=end)
-            if file.can_comment(here.line_start, end) and fingerprint(here, {file.path: file}) == finding.fingerprint:
+            if file.can_comment(here.line_start, end) and fingerprint(here, {finding.path: file}) == finding.fingerprint:
                 return here.line_start, end
     return None
 
