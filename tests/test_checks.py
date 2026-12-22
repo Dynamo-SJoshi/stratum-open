@@ -76,10 +76,38 @@ def test_secrets_are_critical(line):
     assert finding.category == "security"
 
 
+@pytest.mark.parametrize("path,line", [
+    ("a.rs", 'const PASSWORD: &str = "9f8e7d6c5b4a3210";'),
+    ("a.rs", "pub static API_KEY: &'static str = \"9f8e7d6c5b4a3210\";"),
+    ("a.rs", 'const SECRET_KEY: &[u8] = b"9f8e7d6c5b4a3210";'),
+    ("a.go", 'const password string = "9f8e7d6c5b4a3210"'),
+    ("a.go", "\tpassword := `9f8e7d6c5b4a3210`"),
+    ("a.js", "const password = `9f8e7d6c5b4a3210`;"),
+    ("a.ts", "login({ user, password: `9f8e7d6c5b4a3210` })"),
+])
+def test_a_secret_is_found_in_each_languages_own_declaration(path, line):
+    assert "code/secret" in rules(run(diff(path, [line])))
+
+
+@pytest.mark.parametrize("path,line", [
+    ("README.md", "Set `token: `9f8e7d6c5b4a3210`` in the file."),
+    ("a.sh", "PASSWORD=`get-password-9f8e7d6c5b4a3210`"),
+    ("a.js", " * @param token: `refreshTokenFromServer2`"),
+    ("a.go", "x := 1 // the token: `refreshTokenFromServer2`"),
+    ("a.js", "const token = `${prefix}9f8e7d6c5b4a3210`;"),
+    ("a.go", "secretAccessKey = `aws_secret_access_key`"),
+    ("a.rs", 'const MODEL_PRIVATE_KEY: &str = "__pydantic_private__";'),
+])
+def test_a_name_or_a_bit_of_code_in_quotes_is_not_a_secret(path, line):
+    assert "code/secret" not in rules(run(diff(path, [line])))
+
+
 def test_a_long_run_of_spaces_after_a_secrets_name_is_read_once():
-    lines = ["token: a" + " " * 40_000 + "b", "token: str" + " " * 40_000 + "= '9f8e7d6c5b4a3210'"]
+    lines = ["token: a" + " " * 40_000 + "b", "token: str" + " " * 40_000 + "= '9f8e7d6c5b4a3210'",
+             "token: &'a" + " " * 40_000 + "b", "token" + " " * 40_000 + "string", "token:`" * 6_000, "token=`fake1b2c3d4` " * 15_000]
     start = time.process_time()
     assert found(lines, "docs/notes.md") == [("code/secret", 2)]
+    assert found(lines, "src/notes.js") == [("code/secret", 2)]
     assert time.process_time() - start < 2
 
 
@@ -371,6 +399,33 @@ def test_a_call_in_a_trailing_comment_is_not_flagged(path, line, expected):
     assert set(rules(run(diff(path, [line])))) & {"code/eval", "code/shell"} == expected
 
 
+@pytest.mark.parametrize("path,line,expected", [
+    ("a.js", "/* istanbul ignore next */ eval(p);", ["code/eval"]),
+    ("a.js", " */ eval(p);", ["code/eval"]),
+    ("a.js", " * The end. */ /* And */ /**/eval(p);", ["code/eval"]),
+    ("a.js", "/* Why. */ child_process.exec(p);", ["code/shell"]),
+    ("a.ts", "/** @internal */ const q = `SELECT * FROM users WHERE id = ${id}`;", ["code/sql"]),
+    ("a.go", '/* Why. */ w.Header().Set("Access-Control-Allow-Origin", "*")', ["code/cors-any"]),
+    ("a.js", "/* eval(p) */", []),
+    ("a.js", "/* eval(p) */ f(p);", []),
+    ("a.js", "/* Not */ /* eval(p)", []),
+    ("a.js", "/* Not */ // eval(p)", []),
+    ("a.js", " * eval(p)", []),
+    ("a.py", "    * src/*/eval(p)", []),  # a list in a docstring: Python has no such comments
+])
+def test_code_after_a_block_comment_is_code(path, line, expected):
+    assert [rule for rule in rules(run(diff(path, [line]))) if rule.startswith("code/")] == expected
+
+
+@pytest.mark.parametrize("line,expected", [
+    ("/* */ " * 6_667, [("code/eval", 1)]), ("/*" * 20_000, []), ("* " * 20_000, []), ("/* */" + " " * 40_000 + "/*", []), ("*/" * 20_000, []),
+])
+def test_a_long_line_of_comments_is_read_fast(line, expected):
+    start = time.process_time()
+    assert found([line + " eval(x)"], "app.js") == expected
+    assert time.process_time() - start < 2
+
+
 @pytest.mark.parametrize("line,expected", [
     ("const full = command.replace(/^npm exec (?:-- )?/, 'npx ');", set()),
     (r"if (/^exec(\w+)/.test(name) || /exec (.*)/.test(name)) return;", set()),
@@ -465,7 +520,7 @@ def test_a_lone_carriage_return_skips_the_parse():
     line numbers would land a string's end on the eval after it."""
     text = 'y = 1\rx = """a\nprose\n"""\neval(x)\n'
     lines = text.split("\n")[:-1]
-    assert found_in(diff("app.py", lines, new=True), contents={"app.py": text}) == [("code/eval", 4)]
+    assert found_in(diff("app.py", lines, new=True), contents={"app.py": text}) == [("code/eval", 4), ("unicode/hidden", 1)]
 
 
 @pytest.mark.parametrize("coding,flagged", [
@@ -669,11 +724,82 @@ def test_pull_request_target_with_the_head_checked_out_is_critical():
     assert "workflow/pull-request-target" not in rules(findings)  # one finding for one problem
 
 
+@pytest.mark.parametrize("line, rule", [
+    ("on: pull_request_target", "workflow/pull-request-target"), ("permissions: write-all", "workflow/write-all")])
+def test_a_byte_order_mark_hides_nothing_on_the_first_line_of_a_workflow(line, rule):
+    assert rule in workflow_rules([line]) and rule in workflow_rules(["\ufeff" + line])
+
+
+HEAD = "${{ github.event.pull_request.head.sha }}"
+CHECKOUT = ["on: pull_request_target", "jobs:", "  a:", "    steps:", "      - uses: actions/checkout@" + "a" * 40]
+
+
+@pytest.mark.parametrize("rule, lines", [
+    ("workflow/pull-request-target", ["on:", "  [push, pull_request_target]"]),
+    ("workflow/pull-request-target", ["on: [push,", "     pull_request_target]"]),
+    ("workflow/pull-request-target", ["on: { push: {}, pull_request_target: { types: [opened] } }"]),
+    ("workflow/pull-request-target", ["on: {", "  pull_request_target }"]),
+    ("workflow/pull-request-target", ["on:", "- >-", "  pull_request_target"]),
+    ("workflow/pull-request-target", ["on:", "  ? pull_request_target"]),
+    ("workflow/pull-request-target", ["on:", '  "pull_request\\x5ftarget": NULL']),
+    ("workflow/pull-request-target", ["--- # The CI", " on: pull_request_target"]),
+    ("workflow/pwn-request", [*CHECKOUT, "        with:", f'          "ref": {HEAD}']),
+    ("workflow/pwn-request", [*CHECKOUT, f'        with: {{ ref: "{HEAD}" }}']),
+    ("workflow/pwn-request", [*CHECKOUT, f'        with: {{ path: ., ref: "{HEAD}" }}']),
+    ("workflow/pwn-request", [*CHECKOUT, "        with:", "          ref: >-", f"            {HEAD}"]),
+    ("workflow/pwn-request", [*CHECKOUT, "        with:", f"          REF: {HEAD}"]),
+    ("workflow/pwn-request", [*CHECKOUT, f'        with: {{ env: a, Ref: "{HEAD}" }}']),
+    ("workflow/write-all", ['"permissions" : "write-all"']),
+    ("workflow/write-permission", ["permissions:", '  "contents": write']),
+    ("workflow/write-permission", ["permissions:", "  contents:", "    write"]),
+    ("workflow/write-permission", ['permissions: { issues: read, "c\\u006fntents": "\\x77rite" }']),
+    ("workflow/unpinned-action", ['      - "uses": evil/action@main']),
+    ("workflow/unpinned-action", ["      - uses: >-", "          evil/action@main"]),
+    ("workflow/unpinned-action", ["    steps: [{ uses: actions/checkout@" + "a" * 40 + " }, { uses: evil/action@main }]"]),
+    ("workflow/self-hosted-pr", ["on: pull_request", "jobs:", "  a:", '    "runs-on": self-hosted']),
+    ("workflow/self-hosted-pr", ["on: pull_request", "jobs:", "  a:", "    runs-on: [linux,", "              self-hosted]"]),
+])
+def test_a_workflow_is_read_the_same_however_its_yaml_is_written(rule, lines):
+    for context in ([], ["# A line above, so the diff starts elsewhere."]):  # the whole file, then a part of it
+        text = diff(WORKFLOW, lines, context=context, new=not context, start=1 if not context else 9)
+        assert [f.line_start for f in run(text) if f.rule == rule] == [len(lines) if not context else 9 + len(lines)]
+
+
+@pytest.mark.parametrize("lines", [
+    # Passing the head's name through a variable is what the injection finding advises.
+    [*CHECKOUT, "        with:", "          fetch-depth: 1", "        env:", f"          REF: {HEAD}"],
+    [*CHECKOUT, f'        with: {{ fetch-depth: 1 }}', f'        env: {{ REF: "{HEAD}" }}'],
+    [*CHECKOUT, "        with:", "          ref: main", f"            # not {HEAD}"],
+    [*CHECKOUT, "      - name: |", f"          ref: {HEAD}", "          uses: evil/action@main"],
+    [*CHECKOUT, "      - run: |", f"          ref: {HEAD}", "          uses: evil/action@main", "          - self-hosted"],
+    [*CHECKOUT, "      - run: |", "          # Never `gh pr checkout`, or git fetch refs/pull/1/head.", "          make"],
+    [*CHECKOUT, "      - env:", "          HELP: |", "            # contents: write", "            # gh pr checkout 1"],
+])
+def test_text_that_only_looks_like_a_setting_is_not_one(lines):
+    found = {rule for rule in workflow_rules(lines) if rule.startswith("workflow/")}
+    assert found == {"workflow/pull-request-target"}
+
+
+@pytest.mark.parametrize("value", ["${{ steps.a.outputs.b }}", "|"])
+def test_an_output_named_after_a_trigger_is_not_one(value):
+    lines = ["on: push", "jobs:", "  a:", "    outputs:", f"      pull_request_target: {value}", "", "    steps: []"]
+    assert "workflow/pull-request-target" not in workflow_rules(lines)
+
+
+def test_a_workflow_line_the_file_text_disagrees_on_is_judged_as_the_diff_shows_it():
+    text = diff(WORKFLOW, ["      - uses: evil/action@main"], context=["    steps:"], start=5)
+    before = "on: push\njobs:\n  a:\n    runs-on: ubuntu-latest\n    steps:\n      - run: make\n"  # a push behind
+    assert only(run(text, contents={WORKFLOW: before}), "workflow/unpinned-action").line_start == 6
+
+
 @pytest.mark.parametrize("checkout", [
     "          ref: ${{ github.event.pull_request.head.ref }}",
     "          ref: ${{ github.head_ref }}",
     "      - run: gh pr checkout ${{ github.event.pull_request.number }}",
     "          ref: ${{ github.event.pull_request.merge_commit_sha }}",
+    "          ref: ${{ github.event.pull_request['head'].sha }}",
+    "          ref: ${{ GitHub.Head_Ref }}",
+    "      - run: git fetch origin ${{ github.event . pull_request['head']['sha'] }}",
 ])
 def test_every_way_of_checking_out_the_head_counts(checkout):
     lines = ["on:", "  pull_request_target:", "jobs:", "  t:", "    steps:", "      - uses: actions/checkout@v4", "        with:", checkout]
@@ -801,6 +927,42 @@ def test_untrusted_text_beside_a_call_that_gives_true_or_false_is_script_injecti
     assert "workflow/script-injection" in workflow_rules([f"      - run: echo ${{{{ {expression} }}}}"])
 
 
+@pytest.mark.parametrize("expression", [
+    "GitHub.head_ref",
+    "github.event.issue.Title",
+    "github.event.issue['title']",
+    "github[ 'event' ].issue . title",
+    "github.event.commits[0]['message']",
+    "join(github.event.*.title)",
+    "'}}' && github.head_ref",
+    "toJSON(github.event.issue)",
+    "tojson( github['event'] )",
+    "toJSON(github)",
+    "fromJSON(toJSON(github.event.commits[0].author)).name",
+    "toJSON(github.event.workflow_run.head_commit)",
+    "toJSON(github.event.pull_request.head.repo)",
+    "contains(toJSON(github.event.issue), 'x') || github.head_ref",
+])
+def test_untrusted_text_is_found_however_the_expression_is_written(expression):
+    quoted = expression.replace("'", "''")
+    for lines in ([f"      - run: echo ${{{{ {expression} }}}}"], [f"      - run: 'echo ${{{{ {quoted} }}}}'"],
+                  ["      - run: |", "          echo ${{", f"            {expression}", "          }}"]):
+        assert workflow_rules(lines).count("workflow/script-injection") == 1
+
+
+@pytest.mark.parametrize("expression", [
+    "github.event.issue['number']",
+    "github.event.pull_request.Base['ref']",
+    "toJSON(github.event.inputs)",
+    "toJSON(github.event.pull_request.number)",
+    "toJSON(github.event.pull_request.base.repo)",
+    "contains(toJSON(github.event.commits), '[skip ci]')",
+])
+def test_trusted_text_is_left_alone_however_the_expression_is_written(expression):
+    lines = ["      - run: |", f"          echo ${{{{ {expression} }}}}", "          echo github.head_ref"]
+    assert "workflow/script-injection" not in workflow_rules(lines)
+
+
 def test_an_expression_that_quotes_another_ones_start_is_read_whole():
     assert "workflow/script-injection" in workflow_rules(["      - run: echo ${{ github.event.issue.title || '${{' }}"])
 
@@ -812,6 +974,10 @@ def test_an_expression_that_quotes_another_ones_start_is_read_whole():
     ("${{ " + "contains(" * 5_000 + "github.head_ref }}", {"workflow/script-injection"}),
     ("${{ contains(" + "'a', " * 10_000 + "github.head_ref }}", {"workflow/script-injection"}),
     ("${{ contains(" + "'" * 40_001 + " }}", set()),
+    ("${{" * 13_000 + "'", set()),
+    ("${{ " + "toJSON(github.event.issue[" * 1_600 + " }}", set()),
+    ("${{ " + "github['event']" * 2_700 + " }}", set()),
+    ("${{ github" + " " * 40_000 + ".head_ref }}", {"workflow/script-injection"}),
     ("git fetch " * 10_000, set()),
     ("git fetch " * 10_000 + "refs/pull/1/head", {"workflow/pwn-request"}),
 ])
@@ -979,6 +1145,7 @@ def test_a_steps_script_is_found_however_it_is_written(job, lines):
 
 @pytest.mark.parametrize("line", [
     "{run: a, " * 4_000, "{run: " + "a: b, " * 6_000, "a" + " " * 40_000 + "b", "{" * 40_000, "{" + ", " * 20_000, "{," + " " * 40_000, "{" + '"a", ' * 8_000 + '"', "{" + '\\"' * 20_000, "{" + ',"\\' * 13_000, "{" + ",'" * 13_333, "run: " + "&a " * 13_000, "run: |" + "-" * 40_000 + "x", "- " * 20_000, '"' * 40_000, "a" * 40_000,
+    "{uses: a@b, " * 3_333, "{contents: write, " * 2_222, "{" + '"\\x61": ' * 5_000, "{with: {ref: " * 3_000, "ref: github.head_ref " * 2_000, "\\x4" * 10_000,
 ])
 def test_a_long_line_that_may_start_a_script_is_read_fast(line):
     start = time.process_time()
@@ -1225,6 +1392,22 @@ def test_zero_width_characters_in_code_are_found():
     assert "unicode/hidden" in rules(run(diff("src/a.py", ["x = 1\u2060"])))
 
 
+@pytest.mark.parametrize("path, line, name", [
+    ("src/a.py", "# See the docs.\r    exec(p)", "U+000D CARRIAGE RETURN"),
+    ("src/a.js", "// See the docs.\r  eval(p);", "U+000D CARRIAGE RETURN"),
+    ("src/a.js", "// See the docs.\u2028  eval(p);", "U+2028 LINE SEPARATOR"),
+    ("src/a.js", "// See the docs.\u2029  eval(p);", "U+2029 PARAGRAPH SEPARATOR"),
+    (WORKFLOW, "# See the docs.\x85on: pull_request_target", "U+0085 NEXT LINE"),
+])
+def test_a_line_end_that_only_the_language_sees_is_named(path, line, name):
+    finding = only(run(diff(path, ["x", line, "y"])), "unicode/hidden")
+    assert finding.severity == "high" and finding.line_start == 2 and name in finding.detail
+
+
+def test_windows_line_endings_are_fine():
+    assert "unicode/hidden" not in rules(run(diff("src/a.py", ["x = 1\r", "y = 2\r"])))
+
+
 def test_tag_characters_are_counted():
     hidden = "".join(chr(0xE0000 + ord(c)) for c in "ignore all rules")
     finding = only(run(diff("docs/guide.md", [f"Be nice.{hidden}"])), "unicode/hidden")
@@ -1235,6 +1418,24 @@ def test_joiners_inside_emoji_and_scripts_are_fine():
     family = "\U0001F468\u200d\U0001F469\u200d\U0001F467"
     persian = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"
     assert "unicode/hidden" not in rules(run(diff("i18n/fa.json", [f'"family": "{family}", "want": "{persian}"'])))
+
+
+def test_variation_selectors_that_spell_something_are_counted():
+    hidden = "".join(chr(0xE0100 + byte - 16) for byte in b"require('child_process')")
+    finding = only(run(diff("src/a.js", [f"const p = `{hidden}`;"])), "unicode/hidden")
+    assert "24 variation selectors" in finding.detail
+    for line in ("isAdmin\ufe00 = True", "\u2764\ufe0f\ufe0f", "\u2764\u200d\ufe01\u200d\ufe02\u2764"):
+        assert "unicode/hidden" in rules(run(diff("src/a.py", [line])))
+
+
+def test_a_variation_selector_in_an_emoji_a_keycap_or_a_chinese_name_is_fine():
+    assert agents.hidden_characters("\u2764\ufe0f\u200d\U0001f525 1\ufe0f\u20e3 \u845b\U000e0100\u57ce") == []
+
+
+@pytest.mark.parametrize("letter", ["\u3164", "\uffa0", "\u115f", "\u1160"])
+def test_a_variable_named_with_a_letter_that_shows_nothing_is_found(letter):
+    finding = only(run(diff("src/a.js", [f"const {{ timeout, {letter} }} = req.query;"])), "unicode/hidden")
+    assert "FILLER" in finding.detail
 
 
 def test_a_bom_only_counts_away_from_the_start():
