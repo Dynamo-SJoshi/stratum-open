@@ -1,6 +1,7 @@
 """End to end on a fake GitHub: review, publish, push again, commands."""
 
 import base64
+import copy
 import json
 import time
 
@@ -229,6 +230,35 @@ def test_superseded_review_is_not_published(gh):
     moving = Moving(diff=DIFF)
     outcome = review_pull(context(moving, FakeModel(model_answer())), 7)
     assert outcome.status == "superseded" and moving.issue_comments_[7] == []
+
+
+def test_a_push_that_starts_no_review_has_the_running_one_start_over():
+    """`review.events` leaves out pushes, so nothing else would review a PR that's pushed to while its first review runs."""
+    gh = FakeGitHub(diff=DIFF)
+    gh.pull = lambda number: copy.deepcopy(gh.pulls[number])  # GitHub's answer, which a later push doesn't reach
+
+    class PushedMeanwhile(FakeModel):
+        def complete(self, system, user, **kwargs):
+            gh.move_head(7, "b" * 40, FIXED)
+            return super().complete(system, user, **kwargs)
+
+    model = PushedMeanwhile(model_answer(), model_answer(findings=[]))
+    outcome = review_pull(context(gh, model, parse_policy("review:\n  events: [opened]\n")), 7)
+    assert (outcome.status, outcome.head, len(model.prompts)) == ("published", "b" * 40, 2)
+    assert [check["head"] for check in gh.checks] == ["b" * 40] and len(gh.issue_comments_[7]) == 1
+
+
+def test_a_pr_merged_while_the_model_reads_it_gets_nothing():
+    gh = FakeGitHub(diff=README_DIFF, linked=[])
+
+    class MergedMeanwhile(FakeModel):
+        def complete(self, system, user, **kwargs):
+            gh.pulls[7]["state"] = "closed"
+            return super().complete(system, user, **kwargs)
+
+    outcome = review_pull(context(gh, MergedMeanwhile(model_answer(findings=[])), CLOSE_UNLINKED), 7)
+    assert (outcome.status, outcome.note) == ("skipped", "the PR isn't open")
+    assert gh.issue_comments_[7] == [] and gh.checks == [] and gh.labels[7] == [] and gh.closed == []  # nor "Closing this PR"
 
 
 def test_a_review_of_the_commit_the_caller_checked_leaves_a_newer_head_alone(gh):
@@ -500,6 +530,25 @@ def test_an_ignore_made_while_a_review_runs_is_kept(gh):
     assert "Dead code" not in summaries[0]["body"].split("<details>")[0]
     dead = next(t for t in gh.threads if "Dead code" in t["comments"][0]["body"])
     assert dead["resolved"] and "Ignored on this PR." in dead["comments"][0]["body"]
+
+
+def test_the_label_is_the_reviews_own_when_another_run_changed_it_meanwhile():
+    class GitHubAnswers(FakeGitHub):
+        def pull(self, number):  # GitHub's answer, which a later change doesn't reach
+            return copy.deepcopy(super().pull(number))
+
+    gh = GitHubAnswers(diff=CLEAN)
+    review_pull(context(gh, FakeModel(NO)), 7)
+    assert gh.labels[7] == ["triage: needs work"]
+
+    class SortedMeanwhile(FakeModel):
+        def complete(self, system, user, **kwargs):  # what an ignore, or CI finishing, can do to the label
+            gh.remove_label(7, "triage: needs work")
+            gh.add_labels(7, ["triage: ready"])
+            return super().complete(system, user, **kwargs)
+
+    assert review_pull(context(gh, SortedMeanwhile(NO)), 7, full=True).triage.key == "needs_work"
+    assert gh.labels[7] == ["triage: needs work"]
 
 
 def test_the_check_follows_findings_ignored_while_a_review_runs(gh):
@@ -1324,6 +1373,7 @@ def test_a_summary_from_before_the_verdict_was_kept_has_none():
     old = {"head": "a" * 40, "findings": [], "mismatch": None}
     state = publish.State.decode(f"<!-- stratum:state {base64.b64encode(json.dumps(old).encode()).decode()} -->")
     assert (state.head, state.model_summary, state.matches_description, state.mismatch) == ("a" * 40, "", "", "")
+    assert state.reviewed == "a" * 40  # nor the commit reviewed, which was its head
 
 
 class ModelServer:
@@ -1479,6 +1529,43 @@ def test_too_many_unread_files_keep_the_old_head(gh, monkeypatch):
     model = FakeModel(model_answer())
     review_pull(context(gh, model), 7)
     assert len(model.prompts) == 1
+
+
+@pytest.mark.parametrize("redrawn, limit", [(False, None), (True, None), (True, 0)])
+def test_a_new_base_branch_has_the_next_review_read_the_whole_pr(gh, monkeypatch, redrawn, limit):
+    """It brings app/beta.py into the diff, which no push changed. An ignore in between reads nothing and mustn't hide that."""
+    alpha, both = two_files().split("diff --git a/app/beta.py")[0], two_files()
+    gh.pulls[7]["base"] = {"ref": "feature-base"}
+    gh.diff = alpha
+    review_pull(context(gh, FakeModel(model_answer(findings=[])), policy=SPLIT), 7)
+    gh.pulls[7]["base"] = {"ref": "main"}
+    gh.diff = both
+    if redrawn:
+        if limit is not None:
+            monkeypatch.setattr("stratum_open.runner.MAX_UNREAD_BYTES", limit)
+        review_pull(context(gh, FakeModel(), policy=SPLIT), 7, retry=False)
+        monkeypatch.undo()
+    gh.move_head(7, "b" * 40)
+    gh.compare[("a" * 40, "b" * 40)] = ["app/alpha.py"]
+    second = review_pull(context(gh, FakeModel(*[model_answer(findings=[])] * 2), policy=SPLIT), 7)
+    assert sorted(second.review.packed.reviewed) == ["app/alpha.py", "app/beta.py"]
+
+    gh.move_head(7, "c" * 40)
+    gh.compare[("b" * 40, "c" * 40)] = ["app/alpha.py"]
+    third = review_pull(context(gh, FakeModel(model_answer(findings=[])), policy=SPLIT), 7)
+    assert third.review.packed.reviewed == ["app/alpha.py"]  # the same base again: only what changed
+
+
+def test_a_state_from_before_the_base_branch_was_kept_counts_as_the_same_base(gh):
+    gh.diff = two_files()
+    review_pull(context(gh, FakeModel(*[model_answer(findings=[])] * 2), policy=SPLIT), 7)
+    assert publish.State.decode(gh.issue_comments_[7][0]["body"]).base == ""
+    gh.pulls[7]["base"] = {"ref": "main"}
+    gh.move_head(7, "b" * 40)
+    gh.compare[("a" * 40, "b" * 40)] = ["app/alpha.py"]
+    second = review_pull(context(gh, FakeModel(model_answer(findings=[])), policy=SPLIT), 7)
+    assert second.review.packed.reviewed == ["app/alpha.py"]
+    assert publish.State.decode(gh.issue_comments_[7][0]["body"]).base == "main"
 
 
 def test_a_file_level_finding_on_a_file_the_model_didnt_answer_for_isnt_called_fixed(gh):

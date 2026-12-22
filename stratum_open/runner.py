@@ -70,6 +70,7 @@ class Context:
     # that can write. Not with the Action: GitHub gives that run a read-only one.
     fork_replies: bool = True
     own_checks: tuple[str, ...] = ()  # check runs of Stratum's own job, which aren't CI
+    early: publish.Early | None = None  # the check run the Action's early step started, for when its comment couldn't be posted
     log: Callable[[str], None] = print
 
 
@@ -87,7 +88,7 @@ class Outcome:
     review: ReviewResult | None = None
     summary: str = ""
     note: str = ""
-    early: publish.Early | None = None  # what `post_early` left for the full review to complete
+    early: publish.Early | None = None  # what `post_early` left for the full review to complete, or what that review completed
     head: str = ""  # the commit the review read, which can be newer than the event's
 
 
@@ -202,15 +203,20 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     comments = gh.issue_comments(number)
     existing, state = publish.current_state(comments, ctx.bot)
     early = publish.Early.decode(existing["body"], head) if existing else None  # `review.early_checks` posted the checks first
+    if early is None and ctx.early is not None and ctx.early.head == head:
+        early = ctx.early
     problems: list[str] = []
 
     # What the model reads this time: everything, or only what changed since
     # the head it last reviewed, plus what it couldn't read there. With no
     # model or `retry=False` it reads nothing, and what changed since that
     # head is what's left unread, so that's worked out on a full review too.
+    # Another base branch can bring files into the diff that no push changed,
+    # so then it's everything again.
     reads = ctx.model is not None and retry
+    base = (pull.get("base") or {}).get("ref") or ""
     since: set[str] | None = None  # the files changed since `state.head`; None when that isn't known
-    if state.head and (not full or not reads):
+    if state.head and (not full or not reads) and state.base in ("", base):
         if state.head == head:
             since = set()
         else:
@@ -441,6 +447,8 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     keep_head = len(json.dumps(unread)) + len(json.dumps(unread_tries)) > MAX_UNREAD_BYTES
     new_state = publish.State(
         head=state.head if keep_head else head,
+        reviewed=head if retry else state.reviewed,
+        base=state.base if keep_head else base,
         unread=state.unread if keep_head else unread,
         tries=state.tries if keep_head else unread_tries,
         findings=saved,
@@ -453,8 +461,13 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     if not post:
         return Outcome(number, "dry-run", findings, sorted_pr, result, publish.render_summary(summary, new_state), head=head)
 
-    # Don't publish a review of a commit that's no longer the PR's head.
-    if gh.pull(number)["head"]["sha"] != head:
+    # Don't publish a review of a PR that closed meanwhile, or of a commit that's no longer its head.
+    latest_pull = gh.pull(number)
+    if latest_pull.get("state") != "open":
+        return Outcome(number, "skipped", findings, review=result, note="the PR isn't open", head=head)
+    if latest_pull["head"]["sha"] != head:
+        if not at and "synchronize" not in ctx.policy.review.events:  # the push starts no review of its own
+            return review_pull(ctx, number, full=full, retry=retry)
         return Outcome(number, "superseded", findings, sorted_pr, result, note="a newer commit arrived", head=head)
 
     # Each publishing step is its own attempt: GitHub refusing one (a token
@@ -505,7 +518,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
         ctx.log(f"couldn't publish the check run: {exc}")
 
     if policy.triage.enabled and not facts.draft:
-        labels = label_names(pull)
+        labels = label_names(latest_pull)  # a command or a CI re-sort may have changed them during the review
         if agent is not None and policy.triage.agent_prs.label:
             try:
                 publish.apply_agent_label(gh, number, policy, agent.likely, agent.commits_read, labels)
@@ -526,7 +539,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
         ctx.storage.record_review(gh.repo, number, head, score, summary.model_summary, findings)  # the summary as posted
     except Exception as exc:  # the review is on GitHub already; a broken database loses only the App's copy
         ctx.log(redact(f"couldn't store the review: {type(exc).__name__}: {exc}"))
-    return Outcome(number, "published", findings, sorted_pr, result, body, head=head)
+    return Outcome(number, "published", findings, sorted_pr, result, body, early=early, head=head)
 
 
 def _early_threads(threads: list[dict], early: publish.Early, bot: str) -> dict[str, dict]:
@@ -558,7 +571,8 @@ def post_early(ctx: Context, number: int) -> Outcome:
     head = pull["head"]["sha"]
     files = parse_diff(gh.pull_diff(number))
     existing, state = publish.current_state(gh.issue_comments(number), ctx.bot)
-    if state.head == head and not state.unread:  # a re-run: the summary is this commit's full review already
+    base = (pull.get("base") or {}).get("ref") or ""
+    if state.head == head and not state.unread and state.base in ("", base):  # a re-run: the summary is this commit's full review already
         return Outcome(number, "skipped", note="this commit has been reviewed")
     muted = sorted(ctx.storage.muted_rules(gh.repo)) if ctx.feedback else []
     # What the full review will leave out, so nothing goes up here only to be taken down.
@@ -572,7 +586,10 @@ def post_early(ctx: Context, number: int) -> Outcome:
         exclude_rules=set(state.ignored_rules) | set(muted) | set(learned.rules if learned else ()),
     )
     policy, findings = engine.policy, engine.findings
-    if gh.pull(number)["head"]["sha"] != head:
+    latest_pull = gh.pull(number)
+    if latest_pull.get("state") != "open":
+        return Outcome(number, "skipped", findings, note="the PR isn't open")
+    if latest_pull["head"]["sha"] != head:
         return Outcome(number, "superseded", findings, note="a newer commit arrived")
 
     threads: list[dict] = []
