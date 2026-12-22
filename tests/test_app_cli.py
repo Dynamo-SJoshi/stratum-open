@@ -573,6 +573,64 @@ def test_a_local_review_takes_the_instruction_files_from_what_it_compares_with(c
     assert len(models) == 2
 
 
+@pytest.mark.parametrize("how", [["--staged"], ["--local", "HEAD~1"]])
+def test_a_local_review_says_what_the_model_didnt_read(committed, capsys, monkeypatch, how):
+    repo, git = committed
+    (repo / ".stratum").mkdir()
+    (repo / ".stratum" / "policy.yml").write_text("review:\n  max_chunks: 1\nchecks:\n  bandit: false\n")  # or a line says when it isn't installed
+    git("add", ".")
+    git("commit", "-q", "-m", "Add a policy")
+    (repo / "big.py").write_text("".join(f"line_{n} = call({n})\n" for n in range(6000)))
+    (repo / "small.py").write_text("def rate(n):\n    return 10 / n\n")
+    git("add", ".")
+    if how != ["--staged"]:
+        git("commit", "-q", "-m", "Add both")
+    monkeypatch.setattr(cli, "model_from_policy", lambda policy: FakeModel('{"summary": "Adds both.", "findings": [], "matches'))
+    assert cli.main(["review", *how]) == 0
+    out, err = capsys.readouterr()
+    assert out == "What this changes: Adds both.\n\n" + ("" if how == ["--staged"] else "No findings.\n")
+    assert err.splitlines()[-3:] == [
+        "1 of the model's replies weren't the JSON asked for or were cut off; anything it found after the cut is missing.",
+        "Read in part (too big for one call): `big.py`", "Not read by the model (1 file past the review's size limit): `small.py`"]
+
+
+def test_a_local_review_says_what_the_per_file_calls_didnt_read():
+    from types import SimpleNamespace
+
+    from stratum_open.diff import Packed
+    from stratum_open.review import ReviewResult
+    from stratum_open.review_large import FileReview, LargeReview
+
+    paths = [f"big{n}.py" for n in range(13)]
+    calls = [{"pass": "file", "path": path} for path in paths[:12]] + [{"pass": "file", "path": "big12.py", "error": "timed out"}, {"pass": "synthesis"}]
+    large = LargeReview([FileReview(path, "reviewed", clipped=True) for path in paths[:12]] + [FileReview("big12.py", "failed")], calls=calls, failed_calls=1)
+    review = ReviewResult(packed=Packed(["the diff"], [], paths[:1], paths[1:], []), calls=[{}])
+    assert cli._model_notes(SimpleNamespace(review=review, large=large, unread={"big12.py"})) == [
+        "1 of 14 model calls failed; some files weren't reviewed.",
+        "Read in part (too big for one call): " + ", ".join(f"`{path}`" for path in paths[:10]) + " and 2 more",
+        "Not read by the model (1 file past the review's size limit): `big12.py`"]
+
+
+def test_a_local_review_leaves_the_commits_signature_out_of_the_prompt(committed, monkeypatch):
+    repo, git = committed
+    git("checkout", "-q", "-b", "feature")
+    (repo / "app.py").write_text("x = 2\n")
+    git("commit", "-q", "-am", "Fix the limit", "-m", "Closes the gap.")
+
+    def read(*args, **kwargs):
+        return subprocess.run(["git", *args], check=True, capture_output=True, text=True, **kwargs).stdout
+
+    signature = "gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----"
+    signed = read("cat-file", "commit", "HEAD").replace("\n\n", f"\n{signature}\n\n", 1)
+    git("reset", "-q", "--hard", read("hash-object", "-t", "commit", "-w", "--stdin", input=signed).strip())
+    git("config", "log.showSignature", "true")
+    assert "signature" in read("log", "-1", "--format=%s")  # git's own answer has a line more
+    model = FakeModel()
+    monkeypatch.setattr(cli, "model_from_policy", lambda policy: model)
+    cli.main(["review", "--local", "main"])
+    assert "Pull request: Fix the limit\nDescription:\nCloses the gap.\n" in model.prompts[0][1]
+
+
 @pytest.mark.parametrize("caller", ["app", "cli"])
 def test_the_instruction_files_are_read_on_the_branch_the_policy_is(server, monkeypatch, caller):
     from fakes import FakeGitHub
