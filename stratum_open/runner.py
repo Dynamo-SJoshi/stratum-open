@@ -30,7 +30,7 @@ from stratum_open.review_large import LargeReview
 from stratum_open.storage import NullStorage, Storage
 from stratum_open.track_record import AuthorRecord, author_identity, build_records, describe_subprocess_error
 from stratum_open.triage import PRFacts, Triage, triage
-from stratum_open.util import count, redact
+from stratum_open.util import count, in_code, redact
 
 MAX_BANDIT_FILES = 20
 MAX_CONTEXT_FILES = 20
@@ -282,7 +282,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
         problems.append("No model is configured, so this review has only the checks.")
     if engine.unanswered:
         names = list(dict.fromkeys(engine.unanswered))
-        problems.append("Not checked at the package registry or OSV: " + ", ".join(f"`{name}`" for name in names[:10])
+        problems.append("Not checked at the package registry or OSV: " + ", ".join(in_code(name) for name in names[:10])
                         + (f" and {len(names) - 10} more" if len(names) > 10 else "") + ". What an earlier review found about them stays.")
     large = engine.large
     # The files sent this time whose answer came back cut off or not the JSON asked for, each
@@ -326,7 +326,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     if waiting:
         problems.append(f"The model hasn't read {_files(waiting)} yet; the next review reads {'it' if waiting == 1 else 'them'}.")
     if stopped:
-        named = ", ".join(f"`{p}`" for p in stopped[:10]) + (f" and {len(stopped) - 10} more" if len(stopped) > 10 else "")
+        named = ", ".join(in_code(p) for p in stopped[:10]) + (f" and {len(stopped) - 10} more" if len(stopped) > 10 else "")
         problems.append(f"Stopped sending {named} to the model on this commit: {MAX_UNUSABLE_TRIES} reviews of it got no usable "
                         "answer (cut off, not the JSON asked for, timed out, or refused by the model server). "
                         f"Push a commit{publish.RETRY_COMMAND} to try again.")
@@ -413,7 +413,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
                         "rejected with 👎 or `/stratum ignore` is left out (review.learn_from_history).")
         if hidden:
             coverage.append("Left out for that: " + "; ".join(
-                f"{f.title} (`{f.path}`" + (f" line {f.line_start}" if f.line_start else "") + ")" if f.path else f.title for f in hidden[:10])
+                f"{f.title} ({in_code(f.path)}" + (f" line {f.line_start}" if f.line_start else "") + ")" if f.path else f.title for f in hidden[:10])
                 + (f"; and {len(hidden) - 10} more." if len(hidden) > 10 else "."))
     summary = publish.Summary(
         findings=findings, inline=set(), policy=policy, model_name=ctx.model.name if ctx.model else None,
@@ -471,7 +471,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
         for thread in threads:  # checks run on every push, so a check's finding that's gone is fixed
             marker = publish.thread_marker(thread, ctx.bot)
             if (marker and marker[1] in LOOKUP_RULES and marker[0] not in saved_before
-                    and any(f"`{name}` " in thread["comments"][0]["body"] for name in engine.unanswered)):
+                    and any(f"{in_code(name)} " in thread["comments"][0]["body"] for name in engine.unanswered)):
                 continue  # it wasn't there to be repeated (an older release's state, or a full one), so nothing says it's fixed
             if marker and not marker[1].startswith("model:") and marker[0] not in current:
                 worse = marker[1] == "deps/vulnerable" and any(  # OSV now lists that same version as malicious
@@ -498,7 +498,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     except GitHubError as exc:
         ctx.log(f"couldn't post the summary comment: {exc}")
     try:
-        publish.publish_check(gh, head, findings, body.split("<details>")[0], conclusion=conclusion, name=policy.review.check_name,
+        publish.publish_check(gh, head, findings, publish.check_text(body), conclusion=conclusion, name=policy.review.check_name,
                               quiet_inline=summary.inline if policy.review.quiet else None,
                               **({"run_id": early.check_run} if early and early.check_run else {}))
     except GitHubError as exc:
@@ -595,9 +595,9 @@ def post_early(ctx: Context, number: int) -> Outcome:
     # Read the summary again just before writing it, as `review_pull` does, so an `ignore` that landed meanwhile is kept.
     latest = publish.find_summary(gh.issue_comments(number), ctx.bot) or existing
     raw_state = publish.state_text(latest["body"]) if latest else ""
-    text = publish.render_early(summary, state, raw_state, early).split("<details>")[0]
+    text = publish.check_text(publish.render_early(summary, state, raw_state, early))
     try:
-        early.check_run = int(gh.start_check_run(head, policy.review.check_name, publish.early_check_title(findings), text[:2000])["id"])
+        early.check_run = int(gh.start_check_run(head, policy.review.check_name, publish.early_check_title(findings), text)["id"])
     except (GitHubError, KeyError, TypeError, ValueError) as exc:
         ctx.log(f"couldn't start the check run: {exc}")
     body = publish.render_early(summary, state, raw_state, early)
@@ -626,8 +626,8 @@ def stop_early(gh: GitHub, number: int, head: str, *, bot: str, name: str, run_i
         title = (gh.check_run_output(run_id).get("title") or "").replace("Model: still running.", "Model: didn't finish.")
         if "Model: didn't finish." not in title:
             title = "Checks only: the model's review didn't finish."
-        text = body.split("<details>")[0] if body is not None else "The model's review didn't finish, so this has only the checks."
-        gh.check_run(head, name, conclusion, title, text[:2000], "", [], run_id=run_id)
+        text = publish.check_text(body) if body is not None else "The model's review didn't finish, so this has only the checks."
+        gh.check_run(head, name, conclusion, title, text, "", [], run_id=run_id)
     return body is not None
 
 
@@ -906,13 +906,13 @@ def _coverage(result: ReviewResult | None, incremental: bool, changed: set[str] 
                 # A bug of ours is said in the review's problems; "didn't answer" would dress it up as an outage.
                 lines.append(f"Stratum sent the model {sent}, but it didn't answer, so they weren't reviewed.")
         if packed.clipped:
-            lines.append("Read in part (too big for one call): " + ", ".join(f"`{p}`" for p in packed.clipped[:10]))
+            lines.append("Read in part (too big for one call): " + ", ".join(in_code(p) for p in packed.clipped[:10]))
         if packed.omitted:
-            lines.append(f"Not read by the model ({_files(len(packed.omitted))} past the review's size limit): " + ", ".join(f"`{p}`" for p in packed.omitted[:10]))
+            lines.append(f"Not read by the model ({_files(len(packed.omitted))} past the review's size limit): " + ", ".join(in_code(p) for p in packed.omitted[:10]))
     lines.append(f"The checks ran on {'the' if len(files) == 1 else 'all'} {_files(len(files))} changed.")
     moved = [f.path for f in files if moved_in(f) and f.path in contents]
     if moved:
-        lines.append("Checked in full, since they moved to where the checks do more: " + ", ".join(f"`{p}`" for p in moved[:10]))
+        lines.append("Checked in full, since they moved to where the checks do more: " + ", ".join(in_code(p) for p in moved[:10]))
     for on, tool, name in ((policy is None or policy.checks.bandit, bandit, "Bandit"),
                            (policy is not None and policy.checks.ruff, ruff, "Ruff"),
                            (policy is not None and policy.checks.shellcheck, shellcheck, "ShellCheck"),
@@ -933,7 +933,7 @@ def _left_out_line(name: str, tool: Any, left_out: list[str], contents: dict[str
     too_long = [p for p in left_out if p in contents and longest is not None and len(contents[p]) > longest]
     past = [p for p in left_out if p not in untexted and p not in too_long]
     parts = [
-        f"{_files(len(paths))} {reason} (" + ", ".join(f"`{p}`" for p in paths[:10]) + (", …" if len(paths) > 10 else "") + ")"
+        f"{_files(len(paths))} {reason} (" + ", ".join(in_code(p) for p in paths[:10]) + (", …" if len(paths) > 10 else "") + ")"
         for paths, reason in ((past, f"past its limit of {tool.MAX_FILES}"), (too_long, f"over {longest or 0:,} characters"),
                               (untexted, "whose text Stratum didn't have"))
         if paths
@@ -968,7 +968,7 @@ def _large_coverage(large: LargeReview | None) -> list[str]:
                      + (f", {len(focused)} of them again for {_and(lenses)}." if focused else "."))
     failed = [f.path for f in large.files if f.status == "failed"]
     if failed:
-        lines.append("Per-file review failed for: " + ", ".join(f"`{p}`" for p in failed[:10]))
+        lines.append("Per-file review failed for: " + ", ".join(in_code(p) for p in failed[:10]))
     return lines
 
 
