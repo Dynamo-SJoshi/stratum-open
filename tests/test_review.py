@@ -199,6 +199,22 @@ def test_project_rules_and_history_go_in_the_prompt():
     assert "     5 +      cur = conn.execute" in user
 
 
+def test_a_templates_hidden_comments_dont_push_the_authors_words_out_of_the_prompts():
+    from stratum_open.review_large import LargeReview, synthesize
+
+    template = "<!--\n" + "Read the contributing guide before you send this.\n" * 40 + "-->\n"
+    body = f"{template}\nAdds the import.{template}\nFixes #3."
+    chunked, walkthrough = FakeModel(), FakeModel("{}")
+    review(title="t", description=body, files=parse_diff(DIFF), policy=parse_policy(None), model=chunked)
+    synthesize(LargeReview(), [], title="t", description=body, policy=parse_policy(None), model=walkthrough)
+    for _, user in (chunked.prompts[0], walkthrough.prompts[0]):
+        assert "Description:\nAdds the import.\n\nFixes #3.\n" in user
+    for description, sent in ((template, "(no description)"), ("Writes `<!-- toc -->` first.", "Writes `<!-- toc -->` first.")):
+        model = FakeModel()
+        review(title="t", description=description, files=parse_diff(DIFF), policy=parse_policy(None), model=model)
+        assert f"Description:\n{sent}\n" in model.prompts[0][1]
+
+
 def test_a_file_name_with_a_newline_stays_on_one_line_of_the_system_prompt():
     from stratum_open.profiles import apply
     from stratum_open.review_large import review_files
@@ -459,6 +475,26 @@ def test_near_json_and_mojibake_are_read():
     assert salvage("nothing useful") is None
 
 
+@pytest.mark.parametrize("text", [
+    "rate(0) raises \u201cdivision by zero\u201d.", "Write a quote as &quot; there.", "s.replace(/&/g, '&amp;')", "label = 'It\u2019s done'",
+    "s.replace('\ufb01', 'fi')", "one\u2028two", "cafe\u0301 \uff1a",
+], ids=["curly-quotes", "quot", "amp", "apostrophe", "ligature", "line-separator", "other-forms"])
+def test_text_in_a_valid_reply_stays_as_the_model_wrote_it(text):
+    reply = json.dumps({"summary": text, "findings": [{"detail": text}]}, ensure_ascii=False)
+    assert parse_json(reply, "findings") == json.loads(reply)
+    assert salvage(reply[:-2]) == json.loads(reply)
+
+
+@pytest.mark.parametrize("old, written", [('"', "\u201c"), ('"', "\uff02"), (": ", "\uff1a"), (", ", "\uff0c")])
+def test_a_reply_with_curly_or_full_width_signs_for_jsons_own_is_read(old, written):
+    reply = '{"findings": [{"title": "Leaks", "line": 3}, ]}'
+    assert parse_json(reply.replace(old, written), "findings") == {"findings": [{"title": "Leaks", "line": 3}]}
+
+
+def test_a_raw_control_character_doesnt_lose_the_findings():
+    assert parse_json('{"findings": [{"title": "Prints \x1b[31mred\x1b[0m\x07"}]}', "findings") == {"findings": [{"title": "Prints red"}]}
+
+
 def test_the_prompt_lists_left_out_files_and_previous_findings():
     big = "".join(
         f"diff --git a/f{i}.py b/f{i}.py\n--- a/f{i}.py\n+++ b/f{i}.py\n@@ -1 +1,40 @@\n x\n" + "".join(f"+line {n} " * 20 + "\n" for n in range(40))
@@ -471,6 +507,21 @@ def test_the_prompt_lists_left_out_files_and_previous_findings():
     _, user = model.prompts[0]
     assert "Not shown, because the review's size limit was reached:" in user
     assert "`f0.py` line 2: Unbounded loop" in user and "Not listed" not in user
+
+
+@pytest.mark.parametrize("context_tokens", [8192, 16384])
+def test_long_paths_dont_push_the_prompt_past_the_context_window(context_tokens):
+    from stratum_open.diff import approx_tokens
+    from stratum_open.review import OUTPUT_RESERVE_TOKENS
+
+    paths = ["/".join(["a" * 200] * 4) + f"/m{n}.py" for n in range(70)]
+    files = parse_diff("".join(f"diff --git a/{p} b/{p}\nnew file mode 100644\n--- /dev/null\n+++ b/{p}\n@@ -0,0 +1 @@\n+x = 1\n" for p in paths))
+    model = FakeModel()
+    policy = parse_policy(f"review:\n  context_tokens: {context_tokens}\n  logic_pass: true\n")
+    review(title="t", description="d" * 5000, files=files, policy=policy, model=model, guidance="g" * 5000)
+    assert max(approx_tokens(system + user) for system, user in model.prompts) + OUTPUT_RESERVE_TOKENS <= context_tokens
+    [listed] = [line for line in model.prompts[0][1].split("\n") if line.startswith("Files changed in this PR: ")]
+    assert listed.endswith(f" and {70 - listed.count('/m')} more")
 
 
 def test_verify_drops_the_findings_the_model_itself_rejects():
