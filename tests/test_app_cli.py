@@ -936,11 +936,12 @@ def test_the_job_skips_what_the_repos_policy_says(server, monkeypatch):
     policy = parse_policy("review:\n  skip_labels: [wip]\n")
     monkeypatch.setattr(server, "context", lambda installation, repo, branch: Context(gh=None, policy=policy, model=None, bot="b[bot]"))
     monkeypatch.setattr("stratum_open.app.review_pull", lambda ctx, number: reviewed.append(number))
-    payload = json.loads(pr_event(number=11))
-    payload["pull_request"]["labels"] = [{"name": "wip"}]
-    server.run("pull_request", payload)
+    for action in ("synchronize", "edited"):
+        payload = json.loads(pr_event(number=11, action=action))
+        payload["pull_request"]["labels"] = [{"name": "wip"}]
+        server.run("pull_request", payload)
     assert reviewed == []
-    assert server.storage.export("acme/widget")["jobs"][-1]["outcome"] == "skipped"
+    assert [job["outcome"] for job in server.storage.export("acme/widget")["jobs"]] == ["skipped", "skipped"]
 
 
 @pytest.mark.parametrize("sent, outcome", [(["opened", "synchronize"], "published"), (["synchronize", "synchronize"], "skipped")])
@@ -954,6 +955,32 @@ def test_a_push_that_replaces_a_waiting_review_keeps_what_it_waited_for(server, 
     [(event, payload)] = server._pending.values()
     server.run(event, payload)
     assert server.storage.export("acme/widget")["jobs"][-1]["outcome"] == outcome
+
+
+@pytest.mark.parametrize("sent, events, outcome", [
+    (["edited"], "opened", "edited"),
+    (["edited", "edited"], "opened, synchronize", "edited"),
+    (["synchronize", "edited"], "opened, synchronize", "reviewed"),  # it reads the new text itself
+    (["edited", "synchronize"], "opened, synchronize", "reviewed"),
+    (["edited", "reopened"], "opened", "edited"),
+])
+def test_an_edit_sorts_the_pr_again_or_joins_the_review_that_waits(server, jobs, monkeypatch, sent, events, outcome):
+    from stratum_open.policy import parse_policy
+    from stratum_open.runner import Outcome
+
+    jobs["policy"] = parse_policy(f"review:\n  events: [{events}]\n")
+    monkeypatch.setattr("stratum_open.app.review_pull", lambda ctx, number, edited=False: Outcome(number, "edited" if edited else "reviewed"))
+    for action in sent:
+        assert call(server, pr_event(action=action))[1] == {"queued": True}
+    assert server._queue.qsize() == 1
+    [(event, payload)] = server._pending.values()
+    server.run(event, payload)
+    assert server.storage.export("acme/widget")["jobs"][-1]["outcome"] == outcome and list(server._rebuilds) == ["acme/widget"]
+
+
+def test_an_edit_by_a_bot_is_never_queued(server):
+    edited = {**json.loads(pr_event(action="edited")), "sender": {"login": "describer[bot]", "type": "Bot"}}
+    assert call(server, json.dumps(edited).encode())[1] == {"queued": False}
 
 
 def test_the_review_goes_on_when_reading_reactions_fails(server, monkeypatch):

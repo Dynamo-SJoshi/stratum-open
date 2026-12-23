@@ -134,6 +134,7 @@ class State:
     clipped: list[str] = field(default_factory=list)  # paths the model has read only in part, as too big for one call
     omitted: list[str] = field(default_factory=list)  # paths the model hasn't read, as past the review's size limit
     omitted_more: int = 0  # about how many more of both there are, that had no room
+    profile: str = ""  # `review.profile` as the review ran with it, for a run that can't ask the model its size
 
     def tries_by_path(self) -> dict[str, int]:
         return dict(zip(self.unread, self.tries)) if len(self.tries) == len(self.unread) else {}
@@ -172,6 +173,7 @@ class State:
                 clipped=[str(x) for x in data.get("clipped", []) if isinstance(x, str)],
                 omitted=[str(x) for x in data.get("omitted", []) if isinstance(x, str)],
                 omitted_more=int(data.get("omitted_more") or 0),
+                profile=str(data.get("profile") or ""),
             )
         except (ValueError, TypeError, AttributeError):
             return cls()
@@ -554,6 +556,13 @@ def render_summary(summary: Summary, state: State) -> str:
         state.lost = dropped.get("source") == "model" and not dropped.get("covered") or state.lost
         encoded = state.encode()
     return body[: COMMENT_LIMIT - len(encoded) - 1] + "\n" + encoded
+
+
+def shown_walkthrough(body: str) -> dict[str, Any]:
+    """The walkthrough call's part of a summary, for `Summary`, to show it again as it is."""
+    first = re.search(r"^\*\*Check first:\*\*\n- (.*?)\n\n", body, re.MULTILINE | re.DOTALL)
+    text = re.search(r"^<details><summary>Walkthrough</summary>\n\n(.*?)\n\n</details>$", body, re.MULTILINE | re.DOTALL)
+    return {"priorities": [first[1]] if first else [], "walkthrough": text[1] if text else ""}
 
 
 def _two_lists(summary: Summary, lines: list[str]) -> list[Finding]:
