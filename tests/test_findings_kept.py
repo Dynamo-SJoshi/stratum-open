@@ -17,7 +17,8 @@ from fakes import FakeGitHub, FakeModel
 from stratum_open import runner
 from stratum_open.checks import PackageInfo, PackageLookup, bandit, dependencies, run_checks
 from stratum_open.diff import WITHHELD, parse_diff
-from stratum_open.engine import PATH_RULES
+from stratum_open.engine import PATH_RULES, settle
+from stratum_open.findings import Finding
 from stratum_open.github import commands, publish
 from stratum_open.github.api import GitHubError
 from stratum_open.gitlab.api import _git_diff
@@ -65,6 +66,13 @@ class PR:
         outcome = review_pull(self.ctx(*findings), 7, **kwargs)
         return [f.rule for f in outcome.findings], *self.gh.labels[7], self.gh.checks[-1]["conclusion"]
 
+    def review_of(self, head, diff, *findings):
+        """`review` of a commit that is no longer the PR's head, as when the push comes while it's posting."""
+        now = self.gh.pulls[7]["head"]["sha"], self.gh.diff
+        self.gh.move_head(7, head, diff)
+        self.review(*findings)
+        self.gh.move_head(7, *now)
+
     def comment(self, body, reply_to=""):
         """A maintainer's comment on the PR, or in the thread with the title `reply_to`."""
         self.gh.permissions["erin"] = "write"
@@ -78,14 +86,17 @@ class PR:
     def state(self):
         return publish.State.decode(self.gh.issue_comments(7)[-1]["body"])
 
-    def ignore_midway(self, rule, fingerprint=None):
-        """A rule or a finding ignored during the next review, once the engine is done."""
+    def midway(self, run):
+        """Calls `run` during the next review, once the engine is done."""
         def linked_issues(number):
             del self.gh.linked_issues
-            commands._record_ignore(self.gh, number, BOT, fingerprint=fingerprint, rule=rule)
+            run()
             return self.gh.linked_issues(number)
 
         self.gh.linked_issues = linked_issues
+
+    def ignore_midway(self, rule, fingerprint=None):
+        self.midway(lambda: commands._record_ignore(self.gh, 7, BOT, fingerprint=fingerprint, rule=rule))
 
     def threads(self):
         """Each thread's title, and the reason it was closed for ("" while it's open)."""
@@ -324,6 +335,42 @@ def test_an_ignored_finding_doesnt_come_back_in_other_words_but_takes_no_reporte
         pr.push(new_file("app/a.py", *lines, f"x = {n}"), "app/a.py")
         assert pr.review(finding)[0] == ["model:seats-counted-twice"]
     assert pr.threads() == [("Crash without a price", "Ignored on this PR."), ("Seats counted twice", "")]
+
+
+@pytest.mark.parametrize("ignored, other", [("critical", "high"), ("critical", "medium"), ("high", "medium")])
+def test_an_ignored_finding_doesnt_hide_a_less_severe_one_that_goes_past_its_lines(ignored, other):
+    crash, again = said("\n".join(TOTAL[1:3]), "Crash without a price", ignored), said(TOTAL[2], "None times seats", other)
+    halved = said("\n".join(TOTAL[2:4]), "Halves what is charged", other)
+    for first in ([crash], [crash, halved]):  # it's found once the other was ignored, or was covered by it until then
+        pr = PR(new_file("app/a.py", *TOTAL))
+        assert pr.review(*first)[0] == ["model:crash-without-a-price"]
+        pr.comment("/stratum ignore", reply_to="Crash without a price")
+        for n, said_now in enumerate(([halved, again], [crash, again], [])):
+            pr.push(new_file("app/a.py", *TOTAL, f"x = {n}"), "app/a.py")
+            assert pr.review(*said_now)[0] == ["model:halves-what-is-charged"]
+            assert pr.threads() == [("Crash without a price", "Ignored on this PR."), ("Halves what is charged", "")]
+
+
+def test_an_ignored_finding_of_another_kind_doesnt_count_as_the_same_in_other_words():
+    crash, leak = said("\n".join(TOTAL[1:3]), "Crash without a price", "high"), said("\n".join(TOTAL[1:]), "Leaks the price", "high", "security")
+    pr = PR(new_file("app/a.py", *TOTAL))
+    pr.review(crash, leak)
+    pr.comment("/stratum ignore", reply_to="Crash without a price")
+    pr.comment("/stratum ignore", reply_to="Leaks the price")
+    pr.push(new_file("app/a.py", *TOTAL, "x = 1"), "app/a.py")
+    assert pr.review(said("\n".join(TOTAL[2:4]), "Halves what is charged"))[0] == ["model:halves-what-is-charged"]
+
+
+def test_an_ignored_finding_hides_only_what_lies_within_its_lines():
+    def found(line_start, line_end, path="app/a.py", category="bug", severity="high"):
+        return Finding(f"{severity} {line_start}", "", severity, category, path, line_start, line_end, fingerprint=f"{severity} {path} {line_start}")
+
+    crash, halves = found(2, 3), found(3, 4, severity="medium")  # crash is ignored, and shares a line with the other
+    for other, hides in ((found(1, 4), True), (found(3, 4), True), (found(4, 5), False), (found(1, 3), False), (found(1, 9, category="security"), False),
+                         (found(1, 9, path="app/b.py"), False), (found(None, None), False), (found(None, None, path=""), False)):
+        ignored = {crash.fingerprint, other.fingerprint}
+        assert settle([other, crash, halves], ignored, ())[0] == [halves] * (not hides), other
+        assert found(None, None, severity="medium") in settle([other, crash, found(None, None, severity="medium")], ignored, ())[0]
 
 
 def test_ignoring_what_the_model_says_of_a_line_leaves_the_checks_finding():
@@ -821,6 +868,13 @@ def test_a_finding_about_a_whole_file_moves_with_it():
     assert pr.state().findings[0]["path"] == "app/b.py"
 
 
+def test_a_finding_about_a_whole_file_the_model_no_longer_says_is_closed_as_the_file_moves():
+    pr = PR(new_file("app/a.py", "x = 1").replace("new file mode 100644\n--- /dev/null", "--- a/app/a.py"))
+    pr.review(said("", "Nothing closes the socket", "critical"))
+    pr.push(renamed("app/a.py", "app/b.py", "x = 1"), "app/a.py", "app/b.py")
+    assert pr.review() == ([], READY, "success")
+
+
 def test_a_finding_on_long_code_moves_with_its_file():
     lines = [f"    total_{n} = rate_{n} * {'x' * 60}" for n in range(6)]
     pr = PR(new_file("app/a.py", "def f():", *lines))
@@ -853,6 +907,20 @@ def test_what_a_person_ignored_or_resolved_stays_so_when_the_file_moves():
         for _ in range(3):
             assert pr.review({**DIVISION, "file": "app/b.py"}, full=True) == before, how
             assert pr.threads() == threads, how
+
+
+def test_a_finding_voted_down_as_its_file_moves_is_closed_and_named_as_hidden():
+    pr = PR(new_file("app/a.py", *TOTAL, *SHELL), "review:\n  learn_from_history: true\n")
+    pr.review(DIVISION)
+    pr.gh.permissions["erin"] = "write"
+    pr.gh.reactions_[pr.gh.threads[0]["comments"][0]["id"]] = [{"content": "-1", "user": {"login": "erin"}}]
+    pr.gh.review_comments_[0]["reactions"] = {"-1": 1}
+    pr.push(new_file("app/b.py", *TOTAL, *SHELL), "app/a.py", "app/b.py")
+    for _ in range(2):
+        assert pr.review()[0] == ["code/shell"]
+        assert pr.threads() == [("Division by zero", "Hidden: maintainers rejected comments like this one on this PR."), OPEN[1]]
+        summary = pr.gh.issue_comments(7)[-1]["body"]
+        assert "**Hidden:** 1 comment like ones maintainers rejected on this PR." in summary and "Left out for that: Division by zero (`app/b.py` line 5)." in summary
 
 
 def test_a_moved_finding_goes_to_the_file_it_was_in():
@@ -888,6 +956,52 @@ def test_a_finding_on_a_common_line_doesnt_go_to_another_file_that_has_it(moved_
     assert pr.review() == ([], READY, "success") and pr.threads()[0][1] == "Resolved: this file is no longer changed by the PR."
 
 
+@pytest.mark.parametrize("how", ["an ignore", "a review that left too much unread"])
+def test_a_finding_that_moved_is_compared_with_the_file_it_moved_to(monkeypatch, how):
+    load = ["def load(path):", "    if not exists(path):", "        return None", "    return read(path)"]
+    queue = ["def pop(self):", "    if not self.items:", "        return None", "    return self.items.pop()"]
+    for there, then, stays in (({}, new_file("app/queue.py", *queue), []),  # it's dropped, and another file has that line
+                               ({"app/store.py": queue}, new_file("lib/store.py", *load), ["lib/store.py"])):  # it moves again
+        files = {"app/load.py": load, **there}
+        pr = PR("".join(new_file(path, *lines) for path, lines in files.items()))
+        pr.gh.files.update({(path, "a" * 40): "\n".join(lines) for path, lines in files.items()})
+        pr.review(said(load[2], "A missing file reads as empty", "critical", path="app/load.py"))
+        pr.push(new_file("app/store.py", *load), "app/load.py", "app/store.py")
+        pr.gh.files["app/store.py", pr.gh.pulls[7]["head"]["sha"]] = "\n".join(load)
+        if how == "an ignore":
+            pr.comment("/stratum ignore some/rule")
+        else:
+            monkeypatch.setattr(runner, "MAX_UNREAD_BYTES", 10)
+            context = pr.ctx()
+            context.model = FakeModel("not JSON", "not JSON")
+            review_pull(context, 7)
+        state = pr.state()
+        assert state.head != state.reviewed and state.findings[0]["path"] == "app/store.py"
+        pr.push(then, "app/store.py", "app/queue.py", "lib/store.py")
+        pr.gh.compare.clear()  # a force-push
+        assert len(pr.review()[0]) == len(stays) and [f["path"] for f in pr.state().findings] == stays
+
+
+def test_a_finding_of_a_first_review_that_left_too_much_unread_is_compared_too(monkeypatch):
+    pr = PR(new_file("app/a.py", *TOTAL))
+    pr.gh.files["app/a.py", "a" * 40] = "\n".join(TOTAL)
+    file_text = pr.gh.file_text
+
+    def refuses(path, ref, **kwargs):  # as GitLab answers when it's asked for no commit
+        if not ref:
+            raise GitHubError(400, "ref is empty")
+        return file_text(path, ref, **kwargs)
+
+    pr.gh.file_text = refuses
+    monkeypatch.setattr(runner, "MAX_UNREAD_BYTES", 10)
+    context = pr.ctx()
+    context.model = FakeModel(json.dumps({"summary": "s", "findings": [DIVISION]})[:-1] + ", {")  # cut off after the finding
+    review_pull(context, 7)
+    assert pr.state().head == "" and pr.threads() == OPEN[:1]
+    pr.push(new_file("app/b.py", "def share(half, n):", TOTAL[4]), "app/a.py", "app/b.py")
+    assert pr.review() == ([], READY, "success") and pr.threads()[0][1] == "Resolved: this file is no longer changed by the PR."
+
+
 def test_a_finding_moves_with_its_code_when_the_file_is_split_or_joined_to_another():
     rest = [f"RATE_{n} = {n}" for n in range(20)]
     for old, new in ((TOTAL + rest, TOTAL), (TOTAL, TOTAL + rest)):
@@ -914,6 +1028,28 @@ def test_a_finding_doesnt_move_to_a_file_the_model_is_never_sent():
         assert pr.review() == ([], READY, "success") and pr.threads()[0][1] == "Resolved: this file is no longer changed by the PR."
 
 
+@pytest.mark.parametrize("git_calls_it", ["added", "renamed"])
+def test_a_checks_finding_moves_to_a_file_the_model_is_never_sent(git_calls_it):
+    ci = ["on: push", "permissions:", "  contents: read", "jobs:", "  t:", "    runs-on: ubuntu-latest", "    steps:", "      - uses: acme/setup@v3"]
+    for old, new, lines, title in ((".github/workflows/ci.yml", ".github/workflows/build.yml", ci, "Action not pinned to a commit"),
+                                   ("app/a.py", "vendor/a.py", [*TOTAL, *SHELL], "Command run through a shell")):
+        for how in ("open", "resolved", "ignored"):
+            pr = PR(new_file(old, *lines))
+            pr.review(*[DIVISION] * (old == "app/a.py"))
+            if how == "resolved":
+                pr.gh.threads[-1]["resolved"] = True
+            elif how == "ignored":
+                pr.comment("/stratum ignore", reply_to=title)
+            rules, threads = pr.review()[0], pr.threads()
+            assert threads[-1] == (title, "Ignored on this PR." if how == "ignored" else "")
+            pr.push(renamed(old, new, *lines) if git_calls_it == "renamed" else new_file(new, *lines), old, new)
+            if old == "app/a.py":  # what the model said there doesn't go along
+                rules.remove("model:division-by-zero")
+                threads[0] = threads[0][0], "Resolved: this file is no longer changed by the PR."
+            for _ in range(2):
+                assert pr.review()[0] == rules and pr.threads() == threads
+
+
 @pytest.mark.parametrize("before, after", [(["app/a.py", "app/b.py"], "app/b.py"), (["app/a.py", "app/b.py"], "app/c.py")])
 def test_two_files_that_become_one_leave_one_comment_open(before, after):
     pr = PR("".join(new_file(path, *TOTAL) for path in before))
@@ -932,6 +1068,96 @@ def test_a_comment_that_couldnt_be_moved_with_its_file_is_posted_again():
     pr.push(new_file("app/b.py", *TOTAL), "app/a.py", "app/b.py")
     fail_once(pr.gh, "edit_review_comment")
     assert pr.review()[0] == ["model:division-by-zero"] and ids(pr)[0] <= ids(pr)[1]
+
+
+# ── two reviews at once ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("second", ["/stratum review", "an ignore", "a push"])
+def test_what_another_review_found_meanwhile_stays(second):
+    code = new_file("app/a.py", *TOTAL)
+    pr = PR(code)
+    crash, unused = said(TOTAL[1], "Crash without a price"), said(TOTAL[2], "Counts a seat twice")
+    pr.review(crash)
+    pr.midway(lambda: pr.review(DIVISION, crash, full=True))  # it started first, or answers sooner
+    if second == "/stratum review":
+        pr.review(crash, unused, full=True)
+    elif second == "an ignore":
+        pr.comment("/stratum ignore some/rule")
+    else:
+        code += new_file("b.txt", "b")
+        pr.push(code, "b.txt")
+        pr.review()
+    both = ["Division by zero", "Crash without a price"] + ["Counts a seat twice"] * (second == "/stratum review")
+    for n in range(2):
+        assert sorted(pr.threads()) == sorted((title, "") for title in both)
+        assert sorted(f["title"] for f in pr.state().findings) == sorted(both)
+        assert (pr.gh.labels[7], pr.gh.checks[-1]["conclusion"]) == (["triage: needs work"], "failure")
+        pr.push(code + new_file("c.txt", f"{n}"), "c.txt")
+        pr.review()
+    pr.push(new_file("app/a.py", *TOTAL[:2]), "app/a.py", "c.txt")
+    assert pr.review()[0] == ["model:crash-without-a-price"] and dict(pr.threads())["Division by zero"] == CHANGED
+
+
+def test_what_another_review_says_of_the_same_code_meanwhile_stands_when_its_worse_or_the_other_is_ignored():
+    known = said(TOTAL[4], "Rounds the share")
+    for last, now, ignored in (([known], [], ""), ([known], [known], ""), ([], [said(TOTAL[4], "Unsafe division", "critical")], "/stratum ignore model:unsafe-division")):
+        pr = PR(new_file("app/a.py", *TOTAL))
+        pr.review(*last)
+        if ignored:
+            pr.comment(ignored)
+        pr.midway(lambda: pr.review(DIVISION, full=True))
+        for said_now in (now, []):
+            assert pr.review(*said_now, full=True) == (["model:division-by-zero"], "triage: needs work", "failure")
+            assert [why for _, why in pr.threads()] == [""]
+
+
+def test_what_a_review_of_the_commit_before_found_meanwhile_moves_or_goes_with_its_code():
+    fixed = [*TOTAL[:1], "    first = prices[seats]", *TOTAL[2:]]
+    pr = PR(old := new_file("app/a.py", *TOTAL))
+    pr.push(new_file("app/b.py", *fixed), "app/a.py", "app/b.py")
+
+    def other():
+        pr.review_of("a" * 40, old, DIVISION, said(TOTAL[1], "Crash without a price"), said(TOTAL[2], "Counts a seat twice"))
+        commands._record_ignore(pr.gh, 7, BOT, fingerprint=publish.thread_fingerprint(pr.gh.threads[2], BOT), rule=None)
+
+    pr.midway(other)
+    for _ in range(2):
+        assert pr.review()[0] == ["model:division-by-zero"]
+        assert [why for _, why in pr.threads()] == ["", "Resolved: this file is no longer changed by the PR.", "Ignored on this PR."]
+        assert {f["path"] for f in pr.state().findings} == {"app/b.py"} and ids(pr)[0] == ids(pr)[1]
+
+
+def test_what_a_review_of_the_commit_before_found_meanwhile_stays_on_a_file_nobody_can_read_now():
+    pr = PR(old := new_file("app/a.py", *TOTAL))
+    pr.push(unsent("app/a.py"), "app/a.py")
+    pr.midway(lambda: pr.review_of("a" * 40, old, DIVISION))
+    assert pr.review()[0] == ["model:division-by-zero"] and pr.threads() == OPEN[:1]
+    pr.push(new_file("app/a.py", "import os", *TOTAL), "app/a.py")
+    assert pr.review()[0] == ["model:division-by-zero"] and pr.threads() == OPEN[:1]
+
+
+def test_what_another_run_heard_from_a_registry_meanwhile_isnt_called_fixed_without_an_answer():
+    for answer, why in ((None, ""), (PackageInfo(True), FIXED)):
+        registry = Registry(missing={"nosuchpkg"})
+        pr = PR(new_file("requirements.txt", "nosuchpkg"), lookup=registry)
+
+        def other():
+            registry.info = lambda *_: PackageInfo(False)
+            pr.review()
+
+        registry.info = lambda *_: answer
+        pr.midway(other)
+        pr.review()
+        assert dict(pr.threads())["nosuchpkg isn't on PyPI"] == why
+
+
+def test_comments_another_review_posted_and_had_no_room_to_save_stay_open():
+    diff, found = divisions(27, "It's 0 at first.")
+    pr = PR(diff, "review:\n  max_inline_comments: 100\n")
+    pr.midway(lambda: pr.review(*found))
+    pr.review()
+    assert len(pr.threads()) == publish.MAX_STATE_FINDINGS + 1 and not any(why for _, why in pr.threads())
 
 
 # ── a file with no diff to read ──────────────────────────────────────────

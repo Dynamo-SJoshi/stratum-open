@@ -217,10 +217,10 @@ def settle(findings: list[Finding], fingerprints: Collection[str], rules: Collec
     out: the ignored `fingerprints`, and the ignored or muted `rules`. A
     rule's go first, or one would take the place of another rule's finding on
     its lines and then be left out too. An ignored finding does take the place
-    of what the model says of the same lines, so it doesn't come back in other
-    words, but never that of a finding reported before (`standing`, by
-    fingerprint) or a check's: ignoring "it isn't on PyPI" doesn't approve the
-    dependency."""
+    of what the model says of its own lines, so it doesn't come back in other
+    words, but never that of a finding that goes past them, of one reported
+    before (`standing`, by fingerprint) or of a check's: ignoring "it isn't on
+    PyPI" doesn't approve the dependency."""
     # Bandit's copy of a finding of Stratum's own goes with it, or a mute of `code/shell` would only rename it `bandit/B602`.
     own = {f.fingerprint for f in dedupe([f for f in findings if f.source == "check"])}
     ruled_out = [f for f in findings if f.rule in rules]
@@ -228,7 +228,8 @@ def settle(findings: list[Finding], fingerprints: Collection[str], rules: Collec
     kept = dedupe(findings)
     ignored = [f for f in kept if f.fingerprint in fingerprints]
     if ignored:
-        back = [f for f in findings if f.source == "check" or f.fingerprint in standing]
+        back = [f for f in findings if f.source == "check" or f.fingerprint in standing or f.anchored and not any(
+            i.anchored and (i.path, i.category) == (f.path, f.category) and i.line_start <= f.line_start and f.line_end <= i.line_end for i in ignored)]
         kept = dedupe([f for f in kept + back if f.fingerprint not in fingerprints])
     shown = {f.fingerprint for f in kept}
     return kept, list({f.fingerprint: f for f in ruled_out + ignored if f.fingerprint not in shown}.values())
@@ -350,19 +351,21 @@ def carry(prior: list[dict], files: list[FileDiff], current: set[str], reviewed_
 
 
 def follow(prior: list[dict], files: list[FileDiff], changed: set[str] | None, ignored: Callable[[str], bool],
-           read: Callable[[str], str | None]) -> dict[str, str]:
+           read: Callable[[str], list[str]]) -> dict[str, str]:
     """Moves the prior findings of a file that left the diff to the file it is
     now: the one git says it was renamed to, or a new one that has the code and
     much of the old file (of those `changed` since the last review, when that's
-    known), the one with the most similar path if several do. Never one the
-    model isn't sent, such as an `ignored` one. `read` gives a file's text at
-    the last review, or None. Changes `prior` in place. A path is part of a
-    fingerprint, so this returns the new ones by the old ones."""
+    known), the one with the most similar path if several do. Never one with
+    nothing to read, nor a finding of the model's to an `ignored` one, which
+    only the checks read. `read` gives what may be a file's text as of
+    `prior`, or nothing when that can't be read. Changes `prior` in place. A
+    path is part of a fingerprint, so this returns the new ones by the old
+    ones."""
     here = {f.path for f in files if f.status != "deleted"} | {f.old_path for f in files if f.no_diff}  # `carry` moves those itself
     left = [data for data in prior if data.get("path") and data["path"] not in here]
     if not left:
         return {}
-    candidates = [f for f in files if (f.status == "added" or f.old_path) and sendable(f, ignored)]
+    candidates = [f for f in files if (f.status == "added" or f.old_path) and sendable(f)]
     renamed = {f.old_path: f for f in candidates if f.old_path}
     # With each file's text, to pass over at once those without the first line of the code: a PR can move thousands.
     new = [(f, "\n".join(map(_norm, f.new_side().values()))) for f in candidates if changed is None or f.path in changed]
@@ -371,11 +374,8 @@ def follow(prior: list[dict], files: list[FileDiff], changed: set[str] | None, i
     @cache
     def alike(old: str, text: str) -> bool:
         """Whether more than half the lines of one are in the other: it moved, was split or was merged. A line like `return None` is in many files."""
-        before = read(old)
-        if before is None:
-            return True
-        a, b = ({line for line in map(_norm, side.split("\n")) if line} for side in (before, text))
-        return 2 * len(a & b) > min(len(a), len(b))
+        b, *before = ({line for line in map(_norm, side.split("\n")) if line} for side in (text, *read(old)))
+        return not before or any(2 * len(a & b) > min(len(a), len(b)) for a in before)
 
     saved, moved = {data.get("fingerprint") for data in prior}, {}
     for data in left:
@@ -386,10 +386,12 @@ def follow(prior: list[dict], files: list[FileDiff], changed: set[str] | None, i
             continue
         snippet = data.get("snippet") if isinstance(data.get("snippet"), str) else ""
         start = _norm(snippet.strip().split("\n")[0])
-        options = [renamed[old]] if old in renamed else sorted(
-            (f for f, text in new if start and start in text and alike(old, text)),
+        skip = ignored if finding.source == "model" else lambda path: False
+        renamed_to = renamed[old] if old in renamed and not skip(renamed[old].path) else None
+        options = [renamed_to] if renamed_to else sorted(
+            (f for f, text in new if start and start in text and not skip(f.path) and alike(old, text)),
             key=lambda f: -len(commonprefix([f.path, old])) - len(commonprefix([f.path[::-1], old[::-1]])))
-        file, lines = next(((f, at) for f in options if (at := _where_now(finding, snippet, f))), (renamed.get(old), None))
+        file, lines = next(((f, at) for f in options if (at := _where_now(finding, snippet, f))), (renamed_to, None))
         if file is None:
             continue
         finding.path = file.path

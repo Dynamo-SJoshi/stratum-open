@@ -21,7 +21,7 @@ from stratum_open.checks.common import BINARY_EXTENSIONS, extension
 from stratum_open.checks.dependencies import OSV_RULES, REGISTRY_RULES
 from stratum_open.checks.tools import Worktree
 from stratum_open.diff import FileDiff, parse_diff, sendable
-from stratum_open.engine import COVERED, EngineResult, analyze, default_conclusion, effective_policy, follow, reported, settle, snippet_of  # noqa: F401  (effective_policy: re-exported)
+from stratum_open.engine import COVERED, EngineResult, analyze, carry, default_conclusion, effective_policy, follow, reported, settle, snippet_of  # noqa: F401  (effective_policy: re-exported)
 from stratum_open.findings import Finding, placeable, rank, risk_score
 from stratum_open.github import feedback, publish
 from stratum_open.github.api import GitHub, GitHubError
@@ -298,7 +298,9 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
                 ctx.policy, lambda path: gh.file_text(path, ctx.default_branch, max_bytes=MAX_MOVED_BYTES), ctx.default_branch)
         except GitHubError as exc:
             problems.append(f"Couldn't read the project's instruction files ({exc.status}), so the model reviewed without them.")
-    ignored = set(state.ignored) | {moved.get(fp, fp) for fp in (learned.fingerprints if learned else ())}
+    if learned is not None:  # a vote is on the comment, which has the old fingerprint until this review moves it
+        learned.fingerprints = {moved.get(fp, fp): prs for fp, prs in learned.fingerprints.items()}
+    ignored = set(state.ignored) | set(learned.fingerprints if learned else ())
     ignored_rules = set(state.ignored_rules) | set(muted) | set(learned.rules if learned else ())
     engine = analyze(
         title=pull.get("title") or "", description=pull.get("body") or "", files=files, policy=review_policy, model=ctx.model,
@@ -429,10 +431,22 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     if post:
         latest, fresh = publish.current_state(gh.issue_comments(number), ctx.bot)
         if latest is not None:
+            # What another run found meanwhile, or rates otherwise, stands as what the last review found does (`settle` keeps the most
+            # severe copy). Not what it says of a registry's or OSV's answer, since this run asked too.
+            known = {f.get("fingerprint"): f.get("severity") for f in state.findings}
+            late = [f for f in fresh.findings if known.get(moved.get(f.get("fingerprint"), f.get("fingerprint"))) != f.get("severity") and f.get("rule") not in LOOKUP_RULES]
+            if late:
+                moved.update(_follow(ctx, replace(fresh, findings=late), files, since))
+                carried, closed = carry(late, files, set(), set())
+                engine.found.extend(carried)
+                gone = {**closed, **gone}
+                state.findings = state.findings + late
+            if state.lost is False:
+                state.lost = fresh.lost
             added = [fp for fp in (moved.get(fp, fp) for fp in fresh.ignored) if fp not in state.ignored]
             added_rules = [rule for rule in fresh.ignored_rules if rule not in state.ignored_rules]
             state.ignored, state.ignored_rules = state.ignored + added, state.ignored_rules + added_rules
-            if added or added_rules:
+            if added or added_rules or late:
                 ignored.update(added)
                 ignored_rules.update(added_rules)
                 kept, left_out = settle(engine.found, ignored, ignored_rules, reported(state.findings))
@@ -565,6 +579,8 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
         threads = gh.review_threads(number)
         # The early post's threads are left out, so what's chosen below is what it would be without them.
         posted_early = _early_threads(threads, early, ctx.bot) if early else {}
+        # One someone replied to is never deleted, so once its finding isn't reported it's closed as any other is.
+        posted_early = {fp: t for fp, t in posted_early.items() if fp in current or len(t["comments"]) == 1}
         threads = [t for t in threads if not any(t is e for e in posted_early.values())]
         publish.move_threads(gh, threads, moved, bot=ctx.bot, log=ctx.log)
         saved_before = {f.get("fingerprint") for f in state.findings}
@@ -637,11 +653,14 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
 
 def _follow(ctx: Context, state: publish.State, files: list[FileDiff], since: set[str] | None) -> dict[str, str]:
     """`engine.follow` for the last review's findings, and for what was ignored."""
-    def read(path: str) -> str | None:
+    def read(path: str) -> list[str]:
+        # The findings have the paths of the later of the two: a redraw moves `head` alone, and a review with too much unread `reviewed`
+        # alone, which leaves no `head` when it's the first.
         try:
-            return ctx.gh.file_text(path, state.reviewed, max_bytes=MAX_MOVED_BYTES)
+            texts = [ctx.gh.file_text(path, at, max_bytes=MAX_MOVED_BYTES) for at in {state.reviewed, state.head or state.reviewed}]
         except GitHubError:
-            return None
+            return []
+        return [text for text in texts if text is not None]
 
     moved = follow(state.findings, files, since, ctx.policy.ignored, read)
     state.ignored = [moved.get(fp, fp) for fp in state.ignored]
