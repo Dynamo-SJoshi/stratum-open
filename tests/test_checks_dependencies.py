@@ -109,10 +109,22 @@ def test_a_requirement_goes_on_after_a_backslash():
     text = diff("requirements.txt", lines)
     assert new_names(text) == [("pypi", "flask", 1, False), ("pypi", "httpx", 4, True), ("pypi", "requests", 6, True), ("pypi", "mylib", 9, False)]
     assert pins(text) == [("pypi", "requests", "2.19.1", 7)]
+    assert new_names(diff("requirements.txt", ["made-up\\", "# for the docs"])) == [("pypi", "made-up", 1, True)]
     # Not after a comment, nor where the diff leaves the next line out.
     assert new_names(diff("requirements.txt", ["flask  # C:\\", "httpx", "# C:\\", "rich"])) == [("pypi", "flask", 1, True), ("pypi", "httpx", 2, True), ("pypi", "rich", 4, True)]
     gap = diff("requirements.txt", ["flask \\"]) + "@@ -9,0 +10,1 @@\n+@ git+https://github.com/me/flask\n"
     assert new_names(gap) == [("pypi", "flask", 1, True)]
+
+
+def test_a_requirements_file_has_the_lines_and_the_backslashes_pip_sees():
+    for end in "\v\f\x1c\x1d\x1e\r":
+        assert new_names(diff("requirements.txt", [f"flask==3.0  # pinned{end}made-up\\{end}-pkg==1.0"])) == [("pypi", "flask", 1, True), ("pypi", "made-up-pkg", 1, True)]
+    assert new_names(diff("requirements.txt", ["flask==3.0  # pinned\fmade-up==1.0"], removed=["flask==3.0  # pinned\fmade-up==0.9"])) == []
+    for lines in (["\\made-up\\", "\\-pkg==1.0\\", ""], ["\\made-up-pkg==1.0  # pinned\\", "flask"]):
+        assert new_names(diff("requirements.txt", lines))[0] == ("pypi", "made-up-pkg", 1, True)
+    # A form feed at the end of a line leaves an empty one after it, and a backslash before a space joins nothing.
+    for end in ("\f", " "):
+        assert new_names(diff("requirements.txt", [f"--trusted-host h.example\\{end}", "made-up==1.0"])) == [("pypi", "made-up", 2, True)]
 
 
 @pytest.mark.parametrize("path,kind", [
