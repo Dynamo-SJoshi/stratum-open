@@ -34,7 +34,7 @@ def test_needs_human_beats_everything():
                       rule="workflow/pull-request-target", needs_human=True)
     result = triage(facts(ci=CI.FAILED), [finding], POLICY)
     assert result.key == "needs_human"
-    assert result.reasons == ["Workflow uses pull_request_target (`.github/workflows/ci.yml`)."]
+    assert result.reasons == ["CI is failing.", "Workflow uses pull_request_target (`.github/workflows/ci.yml`)."]
 
 
 def test_ci_held_for_approval_is_no_pass_and_goes_to_a_maintainer():
@@ -277,6 +277,7 @@ def test_a_description_without_a_required_section_needs_work_and_is_told_which()
     "## ℹ️ AI disclosure", "## 1️⃣ AI disclosure",
     "## :robot: AI disclosure", "## AI disclosure (required)", "## [AI disclosure](https://example.com/ai_policy)", "**AI disclosure**",
     "**AI disclosure:**", "__AI disclosure__:", "AI disclosure:", "AI Disclosure", "<h3>AI disclosure</h3>",
+    "<b>AI disclosure:</b>", "**AI disclosure** (required):", ":robot: AI disclosure: ",
 ])
 def test_a_required_section_is_found_however_its_heading_is_written(heading):
     wanted = ("AI disclosure",)
@@ -287,20 +288,25 @@ def test_a_required_section_is_found_however_its_heading_is_written(heading):
 
 
 @pytest.mark.parametrize("answer", [
-    "None.", "N/A", "- [x] No AI was used\n- [ ] AI was used", "* [X] No AI was used", "- Claude, for the tests", "1. Claude", "> none", "```\n# all of it\npytest\n```",
+    "None.", "N/A", "- [x] No AI was used\n- [ ] AI was used", "- [x] AI was used\n  for the tests",
+    "- [ ] AI was used\nNone.", "- [ ] AI was used\n\n  None.", "- [ ] AI was used\n  - Claude, for the tests", "- [ ] AI was used\n  1. Claude", "  - [ ] AI was used\n  None.",
+    "* [X] No AI was used", "- Claude, for the tests", "1. Claude", "> none", "```\n# all of it\npytest\n```",
     "![the output](https://example.com/a.png)", "**None used**", "### Tools\nClaude", "| Tool | For |\n| --- | --- |\n| Claude | tests |", "✅",
 ])
 def test_what_counts_as_an_answer_under_a_required_heading(answer):
     assert unfilled_sections(f"## AI disclosure\n<!-- Which tools? -->\n{answer}\n\n## Notes\n", ("AI disclosure",)) == []
 
 
-@pytest.mark.parametrize("nothing", ["", "<!-- none -->", "- [ ] No AI was used\n* [ ] AI was used\n- [] Both", "-\n- ", "1.\n2.", "---", "* * *", "### Tools\n#### For what"])
+@pytest.mark.parametrize("nothing", ["", "<!-- none -->", "- [ ] No AI was used\n* [ ] AI was used\n- [] Both", "- [\u00a0] No AI was used",
+                                     "- [ ] No AI was used\n- [ ] AI was used, and I have read and tested\n      every line\n  it wrote", "1. [ ] AI was used\r\n   for the tests\r\n  ",
+                                     "-\n- ", "1.\n2.", "---", "* * *", "### Tools\n#### For what"])
 def test_what_doesnt(nothing):
     assert unfilled_sections(f"## AI disclosure\n{nothing}\n\n## Notes\nSee the issue.", ("AI disclosure",)) == [("AI disclosure", True)]
 
 
 @pytest.mark.parametrize("line", ["**AI disclosure:** none", "**AI disclosure**: none", "- **AI disclosure:** none", "AI disclosure: none", "## AI disclosure: none",
-                                  "**AI disclosure (required)** none"])
+                                  "**AI disclosure (required)** none", "- **AI disclosure:** (none used)\n- **Dependencies:** none", "AI disclosure (required): ❌",
+                                  "**AI disclosure**: <https://example.com/chat>", "- AI disclosure: :x:"])
 def test_an_answer_can_follow_its_heading_on_the_line(line):
     assert unfilled_sections(f"Fixes the parser.\n{line}\n## Notes\n", ("AI disclosure",)) == []
 
@@ -315,11 +321,30 @@ def test_a_required_section_ends_where_the_next_one_starts():
     assert unfilled_sections("<summary>Testing</summary>\n\n**By hand**\n- [x] Clicked it", ("Testing",)) == []
     # A box in a list isn't a heading, and other headings that hold the words aren't this one.
     assert unfilled_sections("## Checklist\n- [ ] Testing\n- [x] Docs\n## Testing the summary\npytest", wanted) == [("Summary", False), ("Testing", False)]
+    # In a description that's indented, as a whole or in part, what's under a box isn't always the box's text.
+    assert unfilled_sections("  - [ ] Linted\n  **Summary:** x\n- [ ] Linted\n  ## Testing\n  pytest", wanted) == []
     # The same heading twice: one answer will do.
     assert unfilled_sections("## Testing\n\n## Summary\nx\n\n## Testing\npytest", wanted) == []
 
 
-@pytest.mark.parametrize("line", ["-" + " " * 60_000 + "x", "(" * 60_000, "<" * 60_000, "**" + "a" * 60_000, "- [" + " " * 60_000 + "x", ":a" * 30_000, "a:\n" * 20_000])
+@pytest.mark.parametrize("label", ["- **AI disclosure:**", "* AI disclosure:", "  - **AI disclosure**"])
+def test_a_label_in_a_list_ends_where_the_lists_next_label_starts(label):
+    bullet = label[:label.index("AI")].rstrip("*")
+    for after in (f"{bullet}**Dependencies:** none", f"{bullet}Dependencies: none\nSee the issue.", f"{bullet}Dependencies:"):
+        assert unfilled_sections(f"{label}\n{after}", ("AI disclosure",)) == [("AI disclosure", True)]
+    # What's under the label is its answer, and so is an item that isn't a label.
+    for answer in (f"  {bullet}**Claude:** the tests", f"{bullet}Claude", f"{bullet}https://example.com/chat", "    none",
+                   f"{bullet}[x] Tools: Claude", f"{bullet}ran `tests::ai`", f"{bullet}**Claude** wrote the tests", f"{bullet}**None**"):
+        assert unfilled_sections(f"{label}\n{answer}\n{bullet}**Dependencies:** none", ("AI disclosure",)) == []
+
+
+def test_labels_can_be_the_answer_to_one_outside_a_list():
+    for answer in ("**Before:** two dialogs\n**After:** one", "- **Before:** two dialogs\n- **After:** one"):  # real PRs do both
+        assert unfilled_sections(f"**Screenshots:**\n\n{answer}", ("Screenshots",)) == []
+
+
+@pytest.mark.parametrize("line", ["-" + " " * 60_000 + "x", "(" * 60_000, "<" * 60_000, "**" + "a" * 60_000, "- [" + " " * 60_000 + "x", ":a" * 30_000, "a:\n" * 20_000, "AI disclosure" + ":(" * 30_000,
+                                  "- [ ] a\n" + "  b\n" * 20_000, "- [ ] a\n" + " " * 60_000, "\n" * 60_000 + "x"])
 def test_a_long_description_is_searched_for_sections_in_linear_time(line):
     start = time.perf_counter()
     unfilled_sections(f"## AI disclosure\n{line}", ("AI disclosure",))
@@ -454,8 +479,11 @@ def test_a_queue_line_names_five_of_the_other_prs_for_its_issue():
 def test_an_approved_pr_isnt_waiting_for_a_maintainer_when_stratum_says_what_to_fix():
     pull = {"user": {"login": "dana"}, "comments": [], "mergeable": "MERGEABLE", "open_threads": False,
             "reviews": [{"state": "APPROVED", "on_head": True, "submitted_at": "2026-01-02T00:00:00Z", "user": {"login": "erin"}}]}
+    protected = Finding("Protected path changed", "x", "medium", "maintainability", "ci.yml", source="check", rule="path/protected", needs_human=True)
     for ci, turn in ((CI.PASSED, "approved by a maintainer"), (CI.FAILED, ""), (CI.HELD, "")):
         assert whose_turn(pull, triage(facts(ci=ci), [], POLICY)) == turn
+        # The label is "needs a maintainer", with or without something for the author to fix as well.
+        assert whose_turn(pull, triage(facts(ci=ci), [protected], POLICY)) == whose_turn(pull, triage(facts(ci=ci), [protected], SECTIONS)) == turn
     assert whose_turn({**pull, "open_threads": None}, None) == whose_turn({**pull, "reviews": None}, None) == ""  # not known
     assert whose_turn({**pull, "mergeable": "CONFLICTING"}, None) == "merge conflict for the author to resolve"
 

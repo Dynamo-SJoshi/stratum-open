@@ -46,9 +46,13 @@ _HTML_COMMENT = re.compile(r"<!--.*?-->|(<!--.*|```.*?```|`[^`\n]*`)", re.DOTALL
 _CHECKBOX = re.compile(r"^\s*+[-*]\s*\[[ xX]\].*$|^(\s+)", re.MULTILINE)
 # A heading written as text, and what follows it on its line: "**Testing:** pytest", "Testing: pytest".
 _LABEL = re.compile(r"(?:[-*+]\s++)?+(?:(\*\*|__)(.+?)\1|([^:]*):)(.*)")
+# An answer on such a line that `_words` leaves out: "Testing: (by hand)", "Testing: ✅", "Testing: <https://...>".
+_ASIDE = re.compile(r":[*_\s]*+(?:\([^()]*\w|<\w+:|:\w|[\u2190-\U0010ffff])")
 _BOLD_LINE = re.compile(r"(\*\*|__)(?:(?!\1).)+\1[\s:]*")
-# A line that answers nothing: a blank one, an unticked box, an empty list item, a rule.
-_UNANSWERED = re.compile(r"(?:[-*+]|\d+[.)])\s*+(?:\[\s*+\].*+)?|[-*_\s]*+")
+# An unticked box, with the lines its text wraps onto: those indented more than the box.
+_UNTICKED = re.compile(r"^([^\S\n]*+)(?:[-*+]|\d+[.)])[^\S\n]*+\[[^\S\n]*+\].*+(?:\n\1[^\S\n]++(?!(?:[-*+]|\d+[.)]|#+)\s|$).*+)*+", re.MULTILINE)
+# A line that answers nothing: a blank one, an empty list item, a rule.
+_UNANSWERED = re.compile(r"[-*+]|\d+[.)]|[-*_\s]*+")
 # A line that checks something, in most languages' tests. A PR that only takes other lines out of a test file (a skip
 # marker, a sleep, an unused import) hasn't deleted a test.
 _ASSERTS = re.compile(r"assert(?!ion)|\bexpect\w*\s*[({.]|\braises\(|\.should\b|\bt\.(?:Error|Fatal)|\brequire\.\w+\(t\b", re.IGNORECASE)
@@ -58,6 +62,7 @@ _ASSERTS = re.compile(r"assert(?!ion)|\bexpect\w*\s*[({.]|\braises\(|\.should\b|
 _IMPORT = re.compile(r"""\s*(?:(?:import|from|use)\s|using\s[^(]*$|#\s*include\b|(?:"[^"]*"|\w+,)$"""
                      r"""|(?:(?:const|let|var)\b[^=]*=\s*)?require\(['"][^'"]*['"]\)(?!(?:\.\w+)*\((?!\))))""")
 MIN_DESCRIPTION_CHARS = 40
+FAILING = "CI is failing."
 # GitHub holds an outside contributor's `pull_request` workflows until a maintainer approves them
 # (first-time contributors by default; every outside collaborator, if the repo says so).
 HELD = "CI hasn't run: a maintainer needs to approve the workflows. Comment `/stratum review` once they've run to sort it again."
@@ -138,22 +143,29 @@ def _words(heading: str) -> str:
 def unfilled_sections(body: str, wanted: tuple[str, ...]) -> list[tuple[str, bool]]:
     """The `wanted` sections a description lacks or leaves empty, each with
     whether its heading is there. A section goes on through the smaller
-    headings under it, up to one that's wanted too. A template's text outside
-    a comment can't be told from an answer, so it counts as one."""
+    headings under it, up to one that's wanted too. A label in a list ends at
+    the list's next label; outside a list, labels can be the answer. A
+    template's text outside a comment can't be told from an answer, so it
+    counts as one."""
     names = {key: name for name in wanted if (key := _words(name))}
     answered: dict[str, bool] = {}
     section, depth = "", 0  # the wanted section a line is in, and its heading's level: 7 for a bold line, which the next one ends
-    for line in map(str.strip, _HTML_COMMENT.sub(r"\1", body).splitlines()):
+    item = None  # the indented bullet its heading starts with, if it's in a list
+    for raw in _UNTICKED.sub("", _HTML_COMMENT.sub(r"\1", body)).splitlines():
+        line = raw.strip()
         if _UNANSWERED.fullmatch(line):
             continue
         marks = re.match(r"#{1,6}(?=\s|$)", line)
         level = marks.end() if marks else 7 if "**" in line or "__" in line else 6
         text = line[level:] if marks else line
-        label = None if _words(text) in names else _LABEL.match(text.strip())
+        label = None if _words(text) in names and (marks or not _ASIDE.search(text)) else _LABEL.match(text.strip())
         title, rest = (label[2] or label[3], label[4]) if label else (text, "")
+        bullet = re.match(r"\s*[-*+]\s", raw)
         if (key := _words(title)) in names:
-            section, depth, line = key, level, rest.strip(" *_:")
+            section, depth, line, item = key, level, rest.strip(" *_:"), bullet and bullet[0]
             answered.setdefault(key, False)
+        elif bullet and bullet[0] == item and re.match(r"[^:[]*:[*_]*(?:\s|$)", line):  # not a box, `a::b` or a link
+            section = ""
         elif marks or depth == 7 and _BOLD_LINE.fullmatch(line):
             section, line = section if level > depth else "", ""
         if section and line:
@@ -185,7 +197,7 @@ def triage(
 
     needs_work = []
     if facts.ci == CI.FAILED:
-        needs_work.append("CI is failing.")
+        needs_work.append(FAILING)
     blocking = [f for f in findings if f.severity == "critical" or (f.source == "check" and f.blocking and not f.needs_human)]
     if blocking:
         needs_work.append(f"{count(len(blocking), 'serious finding')} to fix: " + close_code("; ".join(sorted({f.title for f in blocking}))[:200]) + ".")
@@ -230,7 +242,7 @@ def triage(
         evidence.append(f"None of the author's last {struck[1]} merged PRs needed a revert or fix.")
 
     if needs_human:
-        key, reasons = "needs_human", ([HELD] if held and not needs_work else []) + needs_human
+        key, reasons = "needs_human", ([HELD] if held else [FAILING] if facts.ci == CI.FAILED else []) + needs_human
     elif needs_work:
         key, reasons = "needs_work", needs_work
     elif policy.triage.label_low_effort and len(low_effort) >= 3:
@@ -298,7 +310,7 @@ def whose_turn(pull: dict, result: Triage | None) -> str:
         return "merge conflict for the author to resolve"
     approved = any(r["state"] == "APPROVED" and r["on_head"] and not r["user"]["login"].endswith("[bot]") for r in reviews)
     if (approved and not asked and pull.get("mergeable") == "MERGEABLE" and pull.get("open_threads") is False
-            and not (result and (result.key == "needs_work" or HELD in result.reasons))):
+            and not (result and (result.key == "needs_work" or {HELD, FAILING} & {*result.reasons}))):
         # Not "waiting for a maintainer": its checks may be failing, or the project may ask for a second approval.
         return "approved by a maintainer"
     return ""
