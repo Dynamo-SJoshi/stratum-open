@@ -223,14 +223,15 @@ def _by_fingerprint(ctx: Context, pull: dict) -> bool:
 
 
 def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = True, retry: bool = True, at: str = "",
-                edited: bool = False) -> Outcome:
+                edited: bool = False, again: publish.State | None = None) -> Outcome:
     """`retry=False` makes no model call at all (a redraw, like an ignore):
     what the model hasn't read is left for the next review. `at`: the commit
     the caller checked; when the PR's head is another one by now, nothing is
     read or posted, and the head's own review sorts it. `edited`: someone
     edited the title or description, so the PR is sorted again with no model
     call, and never closed. Only if its last review was of this commit and
-    base branch: otherwise that's a review's to do, and it reads the new text."""
+    base branch: otherwise that's a review's to do, and it reads the new text.
+    `again`: when this run starts over, the state it had."""
     gh = ctx.gh
     pull = gh.pull(number)
     if pull.get("state") != "open":
@@ -265,6 +266,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
         return Outcome(number, "skipped", note="Stratum hasn't reviewed this commit on this base branch yet; that review reads the new text", head=head)
     # The Action doesn't start Ollama for an edit or an ignore, so the model can't be asked its size, and a guess could turn checks on or off.
     same_profile = not retry and ctx.policy.review.profile == "auto" and state.profile in PRESETS
+    given = ctx
     if same_profile:
         ctx = replace(ctx, policy=replace(ctx.policy, review=replace(ctx.policy.review, profile=state.profile)))
     since: set[str] | None = None  # the files changed since `state.head`; None when that isn't known
@@ -276,6 +278,9 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
             since = set(compared) & set(paths) if compared is not None else None
     changed = None if full else since
     moved = _follow(ctx, state, files, since)
+    if again:  # the other run may have read the summary before an ignore and written it after
+        state.ignored = list(dict.fromkeys(state.ignored + again.ignored))
+        state.ignored_rules = list(dict.fromkeys(state.ignored_rules + again.ignored_rules))
     # `unread` records paths, not passes: a file read again goes through every
     # pass (per-file, lenses, chunked, verify, synthesis), even if one failed.
     # The tries count only on the commit they were made on, and `/stratum
@@ -438,16 +443,22 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
     # this review was reading the PR: read the summary again before writing
     # it, keep what was ignored meanwhile, and leave those findings out (the
     # score and the check's conclusion then follow the findings that are left).
-    score, conclusion = engine.score, engine.conclusion
+    score, conclusion, fresh = engine.score, engine.conclusion, state
     if complete != engine.complete:
         conclusion = default_conclusion(findings, complete, policy, score)
     if post:
         latest, fresh = publish.current_state(gh.issue_comments(number), ctx.bot)
         if latest is not None:
+            early = early or publish.Early.decode(latest["body"], head)  # posted while this command ran
             # What another run found meanwhile, or rates otherwise, stands as what the last review found does (`settle` keeps the most
             # severe copy). Not what it says of a registry's or OSV's answer, since this run asked too.
             known = {f.get("fingerprint"): f.get("severity") for f in state.findings}
             late = [f for f in fresh.findings if known.get(moved.get(f.get("fingerprint"), f.get("fingerprint"))) != f.get("severity") and f.get("rule") not in LOOKUP_RULES]
+            # That run may also have read what's unread here. One that asks no model starts over then, once, since that's cheap. Not
+            # when all that's new is what was ignored: of many ignores at once, each would start over for another.
+            aside = {"findings": [], "ignored": [], "ignored_rules": [], "triage": {}}
+            if not reads and not again and (late or replace(fresh, **aside) != replace(state, **aside)):
+                return review_pull(given, number, full=full, retry=retry, at=at, edited=edited, again=state)
             if late:
                 moved.update(_follow(ctx, replace(fresh, findings=late), files, since))
                 carried, closed = carry(late, files, set(), set())
@@ -471,13 +482,13 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
                 score = max(0, min(100, risk_score(findings)))
                 conclusion = default_conclusion(findings, complete, policy, score)
             existing = latest  # edit the summary that's there now, never post a second one
-    # What the model says of the PR as a whole. While what it judges is the same, what it said stands.
-    # A run that reads only some of the files replaces it with something worse, never better (as
-    # between the calls of one review); one that reads them all replaces it.
+    # What the model says of the PR as a whole. While what it judges is the same, what it said stands, in
+    # another run meanwhile (`fresh`) too. A run that reads only some of the files replaces it with something
+    # worse, never better (as between the calls of one review); one that reads them all replaces it.
     # After an edit it stands too, until the model reads the new text (`stale`),
     # or any edit would clear a "no". Not a "yes", which was to the old text.
-    kept = state if edited or state.said_of == said_of else publish.State()
-    stale = edited and state.said_of != said_of or (facts.title, facts.body) != (pull.get("title") or "", pull.get("body") or "")
+    kept = next((s for s in (fresh, state) if edited or s.said_of == said_of), publish.State())
+    stale = edited and kept.said_of != said_of or (facts.title, facts.body) != (pull.get("title") or "", pull.get("body") or "")
     partial = not reads or incremental and any(f.path not in changed for f in sent)
     if partial and state.lost:
         problems.append("An earlier review found more than this comment has room to keep, so some of what the model found is missing here."
@@ -574,7 +585,7 @@ def review_pull(ctx: Context, number: int, *, full: bool = False, post: bool = T
         findings=saved, cut=len(findings) + len(covered) > publish.MAX_STATE_FINDINGS or bool((state.cut or state.lost is not False) and no_diff),
         lost=any(f["source"] == "model" and not f.get("covered") for f in saved[publish.MAX_STATE_FINDINGS:]) or (partial or keep_head) and state.lost,
         # "", so the next run that can ask the model does: it's off, or all that was due is too big to send.
-        said_of=said_of if not stale and (kept is state or (reads and (not partial or result.calls))) else "",
+        said_of=said_of if not stale and (kept.said_of or (reads and (not partial or result.calls))) else "",
         model_summary=model_summary, matches_description=matches, mismatch=mismatch,
         ignored=state.ignored, ignored_rules=state.ignored_rules, profile=engine.profile,
         triage={**(state.triage if held else sorted_pr.as_dict()), "additions": facts.additions, "deletions": facts.deletions},
@@ -783,9 +794,10 @@ def stop_early(gh: GitHub, number: int, head: str, *, bot: str, name: str, run_i
     """The model's review of `head` won't come: its step failed, timed out or
     was cancelled, or the PR moved on. The early summary says the review
     didn't finish (unless a newer one has replaced it), and the check run it
-    left in progress is completed with what the checks found. `run_id` and
-    `conclusion` are the early step's, for when the summary no longer says
-    them. Returns whether the summary was changed."""
+    left in progress is completed with what the checks found (unless a later
+    run has completed it). `run_id` and `conclusion` are the early step's,
+    for when the summary no longer says them. Returns whether the summary
+    was changed."""
     latest = publish.find_summary(gh.issue_comments(number), bot)
     early = publish.Early.decode(latest["body"], head) if latest else None
     body = publish.stopped_body(latest["body"]) if latest and early else None
@@ -795,6 +807,8 @@ def stop_early(gh: GitHub, number: int, head: str, *, bot: str, name: str, run_i
     conclusion = (early.conclusion if early else "") or conclusion or "neutral"
     if run_id:
         title = (gh.check_run_output(run_id).get("title") or "").replace("Model: still running.", "Model: didn't finish.")
+        if title and "finish" not in title:  # a later run, such as a command's, has completed it with its own result
+            return body is not None
         if "Model: didn't finish." not in title:
             title = "Checks only: the model's review didn't finish."
         text = publish.check_text(body) if body is not None else "The model's review didn't finish, so this has only the checks."

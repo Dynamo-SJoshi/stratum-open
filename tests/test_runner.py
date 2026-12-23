@@ -1465,6 +1465,21 @@ def test_an_edit_keeps_a_no_and_drops_a_yes_until_the_model_reads_the_new_text(a
         assert said(gh) == SAID_YES and len(model.prompts) == 1 and EDITED not in gh.issue_comments_[7][0]["body"]
 
 
+@pytest.mark.parametrize("before, answer", [(YES, NO), (NO, YES)])
+def test_an_edit_keeps_what_a_review_said_of_the_new_text_meanwhile(before, answer):
+    gh = FakeGitHub(diff=CLEAN)
+    review_pull(context(gh, FakeModel(before)), 7)
+
+    def linked_issues(number):
+        del gh.linked_issues
+        review_pull(context(gh, FakeModel(answer)), 7, full=True)
+        return gh.linked_issues(number)
+
+    gh.linked_issues = linked_issues
+    edit(gh, body="Something else entirely, in more than forty characters.")
+    assert said(gh) == (SAID_NO if answer is NO else SAID_YES) and EDITED not in gh.issue_comments_[7][0]["body"]
+
+
 def test_an_edit_that_leaves_the_text_as_it_was_keeps_a_yes():
     gh = FakeGitHub(diff=CLEAN)
     review_pull(context(gh, FakeModel(YES)), 7)
@@ -1584,6 +1599,79 @@ def test_a_file_read_later_on_the_same_commit_counts_as_part_of_the_same_review(
     model = FakeModel(answer(second))
     review_pull(context(gh, model, policy=SPLIT), 7)
     assert len(model.prompts) == 1 and said(gh)[2] == (f"Says {first}.", verdict, f"why {verdict}")
+
+
+@pytest.mark.parametrize("second, unread", [({"full": True}, ["app/util.py"]), ({"retry": False}, [])], ids=["/stratum review", "an ignore"])
+def test_what_the_model_said_in_another_run_meanwhile_is_kept(second, unread):
+    """The opening review posts while a command's run is at work, and that one gets no answer from the model, or doesn't ask it."""
+    gh = FakeGitHub(diff=CLEAN)
+
+    def linked_issues(number):
+        del gh.linked_issues
+        review_pull(context(gh, FakeModel(NO)), 7)
+        return gh.linked_issues(number)
+
+    gh.linked_issues = linked_issues
+    review_pull(context(gh, FakeModel(DOWN_REPLY)), 7, **second)
+    assert said(gh) == SAID_NO
+    # An ignore doesn't undo what the review read either: CI's result only sorts a PR whose commit was reviewed.
+    state = publish.State.decode(gh.issue_comments_[7][0]["body"])
+    assert (state.reviewed, state.unread) == ("a" * 40, unread)
+    review_pull(context(gh, FakeModel(YES)), 7, full=True)
+    assert said(gh) == SAID_YES
+
+
+def redraw_during(gh, other):
+    """An ignore's redraw, with `other` run while it's at work. Returns how many times it started over."""
+    linked, reads = gh.linked_issues, []
+
+    def linked_issues(number):
+        reads.append(number)
+        if len(reads) == 1:
+            gh.linked_issues = linked
+            other()
+            gh.linked_issues = linked_issues
+        return linked(number)
+
+    gh.linked_issues = linked_issues
+    review_pull(context(gh, None), 7, retry=False)
+    gh.linked_issues = linked
+    return len(reads) - 1
+
+
+def test_what_was_ignored_stays_when_a_redraw_starts_over(gh):
+    """A review reads the summary, an ignore is saved in it, and the review writes it while the ignore's redraw is at work."""
+    review_pull(context(gh, FakeModel(model_answer(matches_description="yes"))), 7)
+    summary = gh.issue_comments_[7][0]
+    before = summary["body"]
+    state = publish.State.decode(before)
+    fp = next(f["fingerprint"] for f in state.findings if f["rule"] == "model:unknown-id")
+    state.ignored, state.ignored_rules = [fp], ["model:dead-code"]
+    gh.edit_comment(summary["id"], publish.replace_state(before, state))
+
+    def review():
+        summary["body"] = before
+        review_pull(context(gh, FakeModel(model_answer(matches_description="no", mismatch="It drops the lock."))), 7, full=True)
+
+    assert redraw_during(gh, review) == 1
+    state = publish.State.decode(summary["body"])
+    assert (state.ignored, state.ignored_rules, state.matches_description) == ([fp], ["model:dead-code"], "no")
+    assert {f["rule"] for f in state.findings if not f.get("covered")} == {"code/sql"}
+
+
+def test_a_redraw_starts_over_for_what_a_review_found_and_not_for_another_ignore(gh):
+    """Starting over for each other's, 20 ignores in a few minutes made over 2,000 requests, and a repo has 1,000 an hour."""
+    def ignore():
+        summary = gh.issue_comments_[7][0]
+        state = publish.State.decode(summary["body"])
+        state.ignored_rules.append("model:dead-code")
+        gh.edit_comment(summary["id"], publish.replace_state(summary["body"], state))
+        review_pull(context(gh, None), 7, retry=False)
+
+    review_pull(context(gh, FakeModel(model_answer(findings=json.loads(model_answer())["findings"][:1]))), 7)
+    assert redraw_during(gh, lambda: review_pull(context(gh, FakeModel(model_answer())), 7, full=True)) == 1
+    assert redraw_during(gh, ignore) == 0
+    assert publish.State.decode(gh.issue_comments_[7][0]["body"]).ignored_rules == ["model:dead-code"]
 
 
 def test_what_the_model_said_is_kept_when_the_unread_files_are_too_many_to_list(monkeypatch):
