@@ -127,6 +127,61 @@ def test_a_requirements_file_has_the_lines_and_the_backslashes_pip_sees():
         assert new_names(diff("requirements.txt", [f"--trusted-host h.example\\{end}", "made-up==1.0"])) == [("pypi", "made-up", 2, True)]
 
 
+@pytest.mark.parametrize("line", [
+    "-e g\\it+https://github.com/me/made-up", "-\\e 'g'it+https\\://github.com/me/made-up", '--edita\\ble "git"+https://github.com/me/made-up',
+    "--pre '-e' git+https://github.com/me/made-up", "-i -e -e git+https://github.com/me/made-up", "--trusted-host 'x -e .' -e git+https://github.com/me/made-up",
+    # None of these is a comment to pip.
+    "-i https://pypi.example/ \\#x -e git+https://github.com/me/made-up", "--pre '#' -e git+https://github.com/me/made-up", "--pre \\x23 -e git+https://github.com/me/made-up",
+])
+def test_an_option_is_read_without_its_quotes_and_backslashes(line):
+    assert new_names(diff("requirements.txt", [line])) == [("pypi", "made-up", 1, False)]
+    # On the line that has the URL, when the one before it was there already.
+    for url in ("https:\\//github.com", "https:/'/github.com'"):
+        assert new_names(diff("requirements.txt", [f"-e git+{url}/me/made-up"], context=["--pre \\"])) == [("pypi", "made-up", 2, False)]
+
+
+def test_a_requirement_ends_where_any_option_starts():
+    for option in ("-\\-hash=sha256:abcd", "-\\C a=b", "-i https://pypi.example/simple", "--pre", "- a comment to pip"):
+        assert new_names(diff("requirements.txt", [f"made-up {option}"])) == [("pypi", "made-up", 1, True)]
+        assert pins(diff("requirements.txt", [f"made-up==1.0 {option}"])) == [("pypi", "made-up", "1.0", 1)]
+
+
+def test_a_requirements_file_has_no_characters_given_by_number():
+    assert new_names(diff("requirements.txt", ["\\u0066lask\\", ""], context=["flask==3.0"])) == [("pypi", "u0066lask", 2, True)]
+
+
+@pytest.mark.parametrize("line,encoding,comment", [
+    ("# -*- coding: utf-7 -*-", "utf-7", "# note+AAo-made-up==1.0"), ("# coding=Latin-1", "Latin-1", "# Thanks to \u00c5made-up==1.0"),
+])
+def test_a_requirements_file_that_pip_reads_in_another_encoding_needs_a_maintainer(line, encoding, comment):
+    assert comment.encode().decode(encoding).splitlines()[1] == "made-up==1.0"
+    for lines, number in (([line, comment], 1), (["# Tools", line, comment], 2), ([line, "# coding: utf-8", comment], 1)):
+        (finding,) = check(diff("requirements.txt", lines, new=True))
+        assert (finding.rule, finding.severity, finding.line_start, finding.needs_human) == ("unicode/hidden", "high", number, True)
+        assert f"`{encoding}`" in finding.detail
+    # The line was there already: in the diff's context, where a removed line can have made it the second, or in the file's full text.
+    text = "\n".join([line, *["flask==3.0"] * 40, comment])
+    assert rules(check(diff("requirements.txt", [comment], context=[line]))) == ["unicode/hidden"]
+    assert rules(check(diff("requirements.txt", removed=["# Tools"], context=["# Ours", line]))) == ["unicode/hidden"]
+    assert rules(check(diff("requirements.txt", [comment], start=42), contents={"requirements.txt": text})) == ["unicode/hidden"]
+
+
+def test_a_utf_16_requirements_file_needs_a_maintainer():
+    # git takes a file for text when its first 8,000 bytes have no NUL.
+    file = b"\xff\xfe" + ("\u2003" * 4000 + "\u2028made-up==1.0").encode("utf-16-le")
+    assert b"\0" not in file[:8000]
+    (finding,) = check(diff("requirements.txt", file.decode("utf-8", "replace").split("\n"), new=True))
+    assert (finding.rule, finding.line_start) == ("unicode/hidden", 1) and "`UTF-16`" in finding.detail
+
+
+def test_a_requirements_file_that_pip_reads_as_utf_8_is_fine():
+    for line in ("# -*- coding: utf-8 -*-", "# coding=UTF8", "# vim: set fileencoding=utf_8 :", "# coding: us-ascii", "#", "x = 'coding: utf-7'"):
+        assert "unicode/hidden" not in rules(check(diff("requirements.txt", [line, "# Tools"], new=True)))
+    for lines in (["# Tools", "", "# coding: utf-7"], ["# coding: utf-8", "# coding: utf-7"], ["# coding: ascii, not coding: utf-7"]):
+        assert check(diff("requirements.txt", lines, new=True)) == []
+    assert check(diff("tools.py", ["# coding: latin-1"], new=True)) == []
+
+
 @pytest.mark.parametrize("path,kind", [
     ("requirements.txt", "requirements"), ("requirements/dev.in", "requirements"), ("dev-requirements.txt", "requirements"),
     ("requirements_test.txt", "requirements"), ("MANIFEST.in", None), ("docs/notes.txt", None),

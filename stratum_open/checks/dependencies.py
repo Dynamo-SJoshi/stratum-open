@@ -173,6 +173,8 @@ def check(
     # registry_lookup is the consent for any lookup, so OSV needs both keys.
     if lookup is not None and policy.dependencies.registry_lookup and policy.dependencies.known_vulnerabilities:
         findings.extend(_known_vulnerable(files, contents, lookup, published, previous, unanswered))
+    for file in files:
+        findings.extend(_other_encoding(file, contents))
     return findings
 
 
@@ -383,6 +385,28 @@ def _malicious(dep: Dependency, version: str, listed: Advisories, info: PackageI
     )
 
 
+# A coding line, or the two bytes that start a UTF-16 file: neither is UTF-8.
+_CODING = re.compile(r"#.*?coding[:=]\s*([-\w.]+)|\ufffd\ufffd", re.ASCII)
+
+
+def _other_encoding(file: FileDiff, contents: dict[str, str] | None) -> list[Finding]:
+    """pip reads a requirements file in the encoding that its first line names, or else its second. What UTF-8 shows as text in
+    a comment can end the line in another encoding, even in Latin-1, and what follows it is then a package."""
+    if manifest_kind(file.path) != "requirements":
+        return []
+    named = [(number, coding[1] or "UTF-16") for number, text in view(file, contents)[:2] if number <= 2 and (coding := _CODING.match(text))]
+    return [Finding(
+        title="pip doesn't read this file as UTF-8",
+        detail=(
+            f"Line {number} makes pip read this file as {in_code(encoding)}, but a review shows it as UTF-8, and Stratum's checks "
+            "read it as that too. What doesn't look like a package can be one that pip installs, with no finding about it."
+        ),
+        severity="high", category="security", path=file.path, line_start=number, line_end=number,
+        suggestion="Save the file as UTF-8, with no line that names another encoding.", source="check", rule="unicode/hidden",
+        confidence=0.95, needs_human=True,
+    ) for number, encoding in named[:1] if not re.match(r"utf[-_]?8|(?:us-)?ascii", encoding, re.IGNORECASE)]
+
+
 # ── finding the new ones ─────────────────────────────────────────────────
 
 _REQUIREMENTS = re.compile(r"(?=(?:.*[-_.])?requirements[-_.])[\w.-]*\.(?:txt|in)")
@@ -451,20 +475,20 @@ def find_new(files: list[FileDiff], contents: dict[str, str] | None = None) -> l
             _old_view(file, contents), *([(number - 1, header), (number, text)] for number, text in gone.items() for header in _HIDDEN_SECTIONS.get(kind, ()))
         ]
         for lines in before:
-            for number, name, source, *_ in _SCANNERS[kind]([(number, _unescaped(text)) for number, text in lines]):
+            for number, name, source, *_ in _SCANNERS[kind]([(number, _unescaped(text, kind)) for number, text in lines]):
                 if source in ("remote", "origin"):
                     remote.update((where, normalise(name, ecosystem)) for where in ([file.path, ecosystem] if number in gone else [file.path]))
                 elif source == "url" and number in gone:
                     urls.add((ecosystem, normalise(name, ecosystem)))
         removed.setdefault(ecosystem, set()).update(
-            normalise(name, ecosystem) for text in file.removed() for name in _loose_names(kind, _unescaped(text))
+            normalise(name, ecosystem) for text in file.removed() for name in _loose_names(kind, _unescaped(text, kind))
         )
     removed_modules = {_GO_MAJOR.sub("", name) for name in removed.get("go", ())}
     found: list[Dependency] = []
     for file, kind in manifests:
         ecosystem = _ECOSYSTEM[kind]
         added = {number for number, _ in checked_lines(file, contents, scope)}
-        entries = _SCANNERS[kind]([(number, _unescaped(text)) for number, text in view(file, contents)])
+        entries = _SCANNERS[kind]([(number, _unescaped(text, kind)) for number, text in view(file, contents)])
         elsewhere = {normalise(name, ecosystem) for number, name, source, *_ in entries if number not in added and source not in ("origin", "url")}
         seen: set[tuple[str, bool]] = set()
         for number, name, source, *_ in entries:
@@ -510,14 +534,16 @@ def _quoted(match: re.Match) -> str:
 _ESCAPE = re.compile(r"\\(?:x([0-9A-Fa-f]{2})|u([0-9A-Fa-f]{4})|U([0-9A-Fa-f]{8})|.)")
 
 
-def _unescaped(text: str) -> str:
+def _unescaped(text: str, kind: str) -> str:
     """The line with each such character written out, if a name or a version can have it: `"\\u0065vil"` is `"evil"`,
-    and JSON's `"evil\\/pkg"` is `"evil/pkg"`. A byte order mark at the start of the file goes: package managers skip it."""
+    and JSON's `"evil\\/pkg"` is `"evil/pkg"`. A requirements file has no such escapes. A byte order mark at the start of
+    the file goes: package managers skip it."""
     def written(match: re.Match) -> str:
         number = int(match[1] or match[2] or match[3] or "0", 16)
         return chr(number) if 32 <= number < 127 and chr(number) not in "\"'\\" else "/" if match[0] == "\\/" else match[0]
 
-    return _ESCAPE.sub(written, text.lstrip("\ufeff"))
+    text = text.lstrip("\ufeff")
+    return text if kind == "requirements" else _ESCAPE.sub(written, text)
 
 
 def _requirement(text: str, strict: bool = False) -> tuple[str, str] | None:
@@ -540,8 +566,8 @@ def _requirement(text: str, strict: bool = False) -> tuple[str, str] | None:
     return match.group(1), "registry"
 
 
-# `-e` and what it installs. It can come after other options, and pip takes any start of `--editable` that is no other option's.
-_EDITABLE = re.compile(r"""\s*(?:-(?:[^#]|(?<=\S)#)*?\s)??(?:-e|--ed[a-z]*)[\s="']*(.*)""")
+# pip takes any start of `--editable` that is no other option's.
+_EDITABLE = re.compile(r"(?<!\S)(?:-e|--ed[a-z]*)[\s=]*")
 _URL = re.compile(r"""\s*(?!(?:\w+\+)?file:)(?P<scheme>[a-z][\w+.-]*)://(?:[^\s/?#@]*@)?(?P<address>[^\s?#"';]*)(?P<rest>\S*)""", re.IGNORECASE)
 _ARCHIVE = re.compile(r"\.(?:whl|conda|zip|tar|t[bgx]z|tlz|tar\.(?:gz|bz2|xz|lz|lzma))$", re.IGNORECASE)
 # A forge's archive of a repository: the file is named after a branch, a tag or a commit.
@@ -581,21 +607,24 @@ def _scan_requirements(lines: list[tuple[int, str]]) -> list[Entry]:
         # A comment ends with its line, whatever is in it.
         if goes_on and following - number in (0, 1) and not re.search(r"(?:^|\s)#", text):
             continue
-        whole, first = "".join(part for _, part in parts), parts[0][0]
+        whole, first = re.sub(r"(?:^|\s)#.*$", "", "".join(part for _, part in parts)), parts[0][0]
         # The line that gives the version or the URL.
-        given = next((at for at, part in parts if re.search("==|://", part)), first)
+        given = next((at for at, part in parts if re.search(r"""==|:["'\\]*/["'\\]*/""", part)), first)
         parts = []
-        editable = _EDITABLE.match(whole)
-        text = editable[1] if editable else re.split(r"\s-[-C]", whole, maxsplit=1)[0]  # without `--hash` and the like
-        if requirement := _requirement(text):
-            name, source = requirement
-            if editable and (source == "registry" or "://" not in text):
-                continue  # a folder
-            entries.append((first, name, source, given, whole))
-            if source == "remote":
-                entries.append((given, name, "origin", given, ""))
-        elif name := _url_name(text):
-            entries.append((given, name, "url", given, whole))
+        # pip reads options as a shell does, so their quotes and backslashes go. An `-e` inside a quoted value then looks like
+        # the option, so each one is read. shlex tells them apart, but takes 12 seconds on a line of 1 MB.
+        options = re.sub(r"""["']|\\(.)""", r"\1", whole) if whole.lstrip().startswith("-") else ""
+        editable = _EDITABLE.split(options)[1:]
+        for text in editable or [re.split(r"\s-", whole, maxsplit=1)[0]]:  # without `--hash` and the like
+            if requirement := _requirement(text):
+                name, source = requirement
+                if editable and (source == "registry" or "://" not in text):
+                    continue  # a folder
+                entries.append((first, name, source, given, text))
+                if source == "remote":
+                    entries.append((given, name, "origin", given, ""))
+            elif name := _url_name(text):
+                entries.append((given, name, "url", given, text))
     return entries
 
 
@@ -1047,7 +1076,7 @@ def find_pinned(files: list[FileDiff], contents: dict[str, str] | None = None) -
         if not kind or file.binary:
             continue
         ecosystem = _ECOSYSTEM[kind]
-        lines = [(number, _unescaped(text)) for number, text in view(file, contents)]
+        lines = [(number, _unescaped(text, kind)) for number, text in view(file, contents)]
         added = {number for number, _ in checked_lines(file, contents, scope)}
         seen: set[tuple[str, str]] = set()
         for _, name, source, number, text in _SCANNERS[kind](lines):
@@ -1072,7 +1101,7 @@ _PEP440 = re.compile(
 )
 _SEMVER = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
 _PRE = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "rc": 2, "pre": 2, "preview": 2}
-_PIN = re.compile(r"^(\()?\s*==\s*([\w.!+-]+)(?(1)\s*\))(?:\s*;.*|\s*\\|\s+--.*)?$", re.S)  # Poetry writes `name (==1.0)`
+_PIN = re.compile(r"^(\()?\s*==\s*([\w.!+-]+)(?(1)\s*\))(?:\s*;.*|\s*\\)?$", re.S)  # Poetry writes `name (==1.0)`
 
 
 def version_key(version: str, ecosystem: str) -> tuple | None:
